@@ -542,6 +542,8 @@ def _drop_unfinished_tail(text: str) -> str:
 
 # ============== ОТПРАВКА ==============
 def fit_to_limit(text: str, limit: int) -> str:
+    if limit <= 0:
+        return ''
     if len(text) <= limit:
         return text
     return text[:limit - 1].rstrip() + '…'

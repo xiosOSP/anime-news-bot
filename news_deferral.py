@@ -32,7 +32,7 @@ class NewsDeferralStore:
                 self._items[key] = row
         except FileNotFoundError:
             pass
-        except (OSError, ValueError, TypeError):
+        except (OSError, ValueError, TypeError, OverflowError):
             # Deferral is optional enrichment, not permission to publish. A bad
             # file disables waiting, leaving the ordinary publication filters.
             self.storage_error = True
@@ -52,10 +52,12 @@ class NewsDeferralStore:
 
     def reserve(self, identity, known_attempts, max_attempts, max_age):
         """Return (wait, attempts); never clear active waits to admit new ones."""
-        if self.storage_error or max_attempts <= 0:
+        if max_attempts <= 0:
             return False, known_attempts
         key = hashlib.sha256(identity.encode('utf-8')).hexdigest()
         with self._lock:
+            if self.storage_error:
+                return False, known_attempts
             now = time.time()
             self._items = {k: v for k, v in self._items.items() if now - v['first_at'] <= self.TTL}
             row = self._items.get(key)
@@ -69,6 +71,10 @@ class NewsDeferralStore:
             try:
                 self._save()
             except OSError:
+                if row is None:
+                    del self._items[key]
+                else:
+                    self._items[key] = row
                 self.storage_error = True
                 return False, seen
             return True, seen + 1

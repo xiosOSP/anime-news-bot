@@ -14,6 +14,7 @@ from collections import Counter
 from datetime import datetime, timedelta, timezone
 import difflib
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -152,6 +153,23 @@ def _atomic_write(path: Path, data) -> None:
             os.unlink(name)
 
 
+def _valid_row(key, row):
+    if not isinstance(row, dict):
+        return False
+    try:
+        if not math.isfinite(float(row.get('at'))):
+            return False
+    except (ValueError, TypeError, OverflowError):
+        return False
+    if key == 'posts':
+        return isinstance(row.get('text'), str)
+    changes, pairs = row.get('changes'), row.get('pairs', [])
+    return (isinstance(changes, list) and all(isinstance(c, str) for c in changes)
+            and isinstance(pairs, list)
+            and all(isinstance(pair, list) and len(pair) == 2
+                    and all(isinstance(word, str) for word in pair) for pair in pairs))
+
+
 class ChannelPostLog:
     """Посты бота в канале (текст, как его вернул Telegram) и правки админов.
 
@@ -170,7 +188,7 @@ class ChannelPostLog:
             if isinstance(raw, dict):
                 for key in ('posts', 'edits'):
                     if isinstance(raw.get(key), dict):
-                        self._data[key] = {str(k): v for k, v in raw[key].items() if isinstance(v, dict)}
+                        self._data[key] = {str(k): v for k, v in raw[key].items() if _valid_row(key, v)}
                 self._data['digest_week'] = str(raw.get('digest_week') or '')
         except (OSError, ValueError):
             pass            # нет файла или он битый — начинаем с чистого листа: это справка, не история
@@ -192,6 +210,8 @@ class ChannelPostLog:
             return False
         row = {'at': time.time(), 'text': str(text)[:4096]}
         for key, value in (meta or {}).items():
+            if str(key) in row:
+                continue
             if isinstance(value, (str, int, float)) and not isinstance(value, bool):
                 row[str(key)] = value if not isinstance(value, str) else value[:300]
         with self._lock:
@@ -206,8 +226,8 @@ class ChannelPostLog:
                 return None
             diff = classify_edit(post.get('text', ''), text, about=str(post.get('about') or ''))
             if not diff['changes']:
-                self._data['edits'].pop(str(message_id), None)
-                self._save_locked()
+                if self._data['edits'].pop(str(message_id), None) is not None:
+                    self._save_locked()
                 return None
             event = dict(diff, at=time.time(), posted_at=post.get('at'),
                          topic=post.get('topic', ''), source=post.get('source', ''))
@@ -216,11 +236,17 @@ class ChannelPostLog:
             return dict(event)
 
     def window(self, days: float = 7, now: float = None) -> tuple[list[dict], list[dict]]:
-        edge = (now or time.time()) - days * 86400
+        end = time.time() if now is None else now
+        edge = end - days * 86400
         with self._lock:
-            posts = [dict(v) for v in self._data['posts'].values() if float(v.get('at') or 0) >= edge]
-            edits = [dict(v) for v in self._data['edits'].values()
-                     if float(v.get('posted_at') or v.get('at') or 0) >= edge]
+            # Правки и посты вытесняются независимо. Считаем одну и ту же
+            # выборку в числителе и знаменателе, в том числе для старых файлов.
+            posts, edits = [], []
+            for mid, post in self._data['posts'].items():
+                if edge <= float(post['at']) <= end:
+                    posts.append(dict(post))
+                    if mid in self._data['edits']:
+                        edits.append(dict(self._data['edits'][mid]))
         return posts, edits
 
     def digest_week(self) -> str:
