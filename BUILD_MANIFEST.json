@@ -2,8 +2,8 @@
   "schema": 1,
   "python_target": "3.11",
   "content_normalization": "UTF-8 text uses LF; binary files are unchanged",
-  "git_commit": "68e7fd4fe46b5acae83e1165b5a4c9d49a5d8e16",
-  "generated_at_utc": "2026-11-24T13:11:37.729722+00:00",
+  "git_commit": "38dcc1ac8609bed0697ba0405169c55887262e61",
+  "generated_at_utc": "2026-12-24T14:23:26.869451+00:00",
   "files": {
     ".claude/skills/find-skills/SKILL.md": {
       "sha256": "c00eeea0e13e74fe4a9d84ba0a8542205a1b736d65f13134fe1a6647eb14976f",
@@ -98,8 +98,8 @@
       "bytes": 32843
     },
     "news_deferral.py": {
-      "sha256": "2a4d04228fa6802df7827f3d7ffc704d403d66503807becb8594692d49258a2e",
-      "bytes": 3134
+      "sha256": "020e84287d8da27cdc28c39bcf45f076d516ebaabcc28adef5fcafaa3bc45042",
+      "bytes": 3345
     },
     "news_parser.py": {
       "sha256": "f875c4335f9be5c9273b603f723884fd2e3c7aa01f888c264ecddbedc534944b",
@@ -110,12 +110,12 @@
       "bytes": 49958
     },
     "post_feedback.py": {
-      "sha256": "96911822e0acc2d875562fb571f4bb9844a69c78e1263fa0cde1154f9f206766",
-      "bytes": 13468
+      "sha256": "1622d1cf12cbb6a7a14950e4a079e2122839fdeae1dd07368148b4cec24db214",
+      "bytes": 14553
     },
     "post_text.py": {
-      "sha256": "4b401cce85bacd21869775f23bd810c8fdde562401e744696396df85173a6123",
-      "bytes": 33788
+      "sha256": "805c3aa474efb830b6066da06652b3a17a50234535c007ac1dcaa757cff4c24b",
+      "bytes": 33825
     },
     "publication_delivery.py": {
       "sha256": "4438548fbe496fe1d640ca0593acec22b0f2da98aeca2d8cac84405b6ece5210",
@@ -284,6 +284,10 @@
     "tests/test_blacklist.py": {
       "sha256": "99467cbe96e569edc58d0f9c227ef21dc6fda0cd8c4744839258ee287409faaa",
       "bytes": 1656
+    },
+    "tests/test_bot_storage_edges.py": {
+      "sha256": "13cfa6d8e5f5e5343b9feb6ee88a0daa91d3cf7383c775aa19c0d3dc80516c3e",
+      "bytes": 2739
     },
     "tests/test_bounded_translation.py": {
       "sha256": "58db38d22f5e0b77bef3353e64640baf377bd2a4e86c2470d6f7ba0e7ebb5ad7",
