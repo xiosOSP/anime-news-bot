@@ -2,8 +2,8 @@
   "schema": 1,
   "python_target": "3.11",
   "content_normalization": "UTF-8 text uses LF; binary files are unchanged",
-  "git_commit": "38dcc1ac8609bed0697ba0405169c55887262e61",
-  "generated_at_utc": "2026-12-24T14:23:26.869451+00:00",
+  "git_commit": "3e82ac2eb566f0893345bb695568ef5a8effec37",
+  "generated_at_utc": "2026-12-24T19:40:30.989084+00:00",
   "files": {
     ".claude/skills/find-skills/SKILL.md": {
       "sha256": "c00eeea0e13e74fe4a9d84ba0a8542205a1b736d65f13134fe1a6647eb14976f",
@@ -58,8 +58,8 @@
       "bytes": 22870
     },
     "docs/llm-providers.md": {
-      "sha256": "d1c1df0a6123ee152672e4df6c446057db521bd45af04bf20a876d8816560fb3",
-      "bytes": 19655
+      "sha256": "a126320943871b8696e6219739eb37cd6d15bed86661230ec6d07e8e88b365b0",
+      "bytes": 20328
     },
     "docs/maintenance-prompt.md": {
       "sha256": "49fb387d0a85bf15cce3107e6208a63c2e762c69969eb4f315f4034f438893b6",
@@ -82,8 +82,8 @@
       "bytes": 1999
     },
     "llm_protocol.py": {
-      "sha256": "031f2dc47577ebb8447ace37b41039896aa8f124951fbbfbed36b6dd60458a2c",
-      "bytes": 46735
+      "sha256": "e77ca696ae09ccc6671febb386a217d9cf60ccebfb35df9778d5feabb1de51fc",
+      "bytes": 46298
     },
     "moderation_llm.py": {
       "sha256": "12767c8d14be0f283c2c0d40846ab0820bf5a26b623235bc258b97642da1eb95",
@@ -458,8 +458,8 @@
       "bytes": 8303
     },
     "tests/test_llm_extra_providers.py": {
-      "sha256": "b7792472e3896018c2e4951854e52bee054f58d45f8ea8b261ad0be95ccf46ed",
-      "bytes": 3981
+      "sha256": "766ea788a0c3f6390c651f12b9ffc6abce8875d2fff8751935c966c714f6c8cc",
+      "bytes": 4874
     },
     "tests/test_llm_failover.py": {
       "sha256": "cb5486aa4f01d8f78994260683142902c4f92154d729b66efdf0b00e9029afc2",
