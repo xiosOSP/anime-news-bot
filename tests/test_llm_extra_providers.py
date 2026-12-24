@@ -41,6 +41,26 @@ def test_model_can_be_changed_by_variable(slots):
     assert slots({'groq': ('gk', 'llama-4-scout')})['extra_groq'][2] == 'llama-4-scout'
 
 
+def test_gemini_flash_lite_with_existing_provider_as_backup(slots, monkeypatch):
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(bot, 'settings', SimpleNamespace(llm_primary_slot='extra_gemini'))
+    monkeypatch.setattr(bot, 'LLM_BASE_URL', GROQ_URL)
+    monkeypatch.setattr(bot, 'LLM_MODEL', GROQ_MODEL)
+    slots({'gemini': ('google-test-key', '')})
+    assert bot._llm_slot_config('extra_gemini') == (
+        'https://generativelanguage.googleapis.com/v1beta/openai',
+        'google-test-key', 'gemini-3.5-flash-lite')
+    assert bot._llm_all_candidates() == [
+        ('extra_gemini', 'gemini-3.5-flash-lite'), ('primary', GROQ_MODEL)]
+    assert bot._llm_backup_slot() == 'primary'
+
+
+def test_explicit_gemini_model_takes_precedence(slots):
+    extra = slots({'gemini': ('google-test-key', 'gemini-3.8-flash')})
+    assert extra['extra_gemini'][2] == 'gemini-3.8-flash'
+
+
 def test_same_provider_and_key_as_the_main_slot_is_not_added_twice(slots):
     # Те же лимиты под другим именем — не запасной.
     assert slots({'mistral': ('main-key', '')}) == {}
