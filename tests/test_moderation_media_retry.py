@@ -176,3 +176,133 @@ async def test_retry_is_not_counted_as_another_message(chat, monkeypatch):
     await bot._mod_media_retry(chat.tg, message, 0)
     rows = [r for r in bot._moderation_windows.get(-100, ()) if r.get('message_id') == 1]
     assert len(rows) == 1
+
+
+@pytest.mark.asyncio
+async def test_old_retry_does_not_replace_an_edit(chat, monkeypatch):
+    monkeypatch.setattr(bot, '_mod_schedule_media_retry', lambda *a: True)
+    check = scanner(monkeypatch, BUSY, media.Scan('checked'), FOUND)
+    old, new = gif(), gif()
+    new.animation.file_unique_id = 'safe'
+    await handle(chat, old)
+    await handle(chat, new)
+    await bot._mod_media_retry(chat.tg, old, 0)
+    assert check.await_count == 2
+    assert bot._mod_recent_media_row(-100, 1)['file_unique_id'] == 'safe'
+    assert await bot._mod_media_sweep(chat.tg, {'file_ids': ['g1'], 'category': 'nsfw'}) == 0
+    chat.tg.delete_message.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_album_review_does_not_hide_later_explicit_file(chat, monkeypatch):
+    check = scanner(monkeypatch, media.Scan('checked', 'nsfw', score=.81), FOUND)
+    first, second = gif(), gif(2)
+    first.media_group_id = second.media_group_id = 'weak-then-strong'
+    second.from_user = first.from_user
+    await handle(chat, first)
+    chat.tg.delete_message.assert_not_awaited()
+    await handle(chat, second)
+    assert check.await_count == 2
+    assert {call.args[1] for call in chat.tg.delete_message.await_args_list} == {1, 2}
+    assert chat.store.warn_count(-100, 51) == 1
+
+
+@pytest.mark.asyncio
+async def test_third_flood_pause_rechecks_when_delete_failed(chat, monkeypatch):
+    monkeypatch.setattr(bot, '_mod_rate_charge', lambda *args, **kwargs: 'over')
+    for _ in range(bot.MODERATION_RATE_ESCALATE - 1):
+        bot._mod_rate_note_pause(-100, 51)
+    chat.tg.delete_message.side_effect = [False, True]
+    check = scanner(monkeypatch, FOUND)
+    await handle(chat, gif())
+    check.assert_awaited_once()
+    assert chat.tg.delete_message.await_count == 2
+    assert chat.store.warn_count(-100, 51) == 1
+
+
+@pytest.mark.asyncio
+async def test_short_limit_retries_both_mutations_once(chat, monkeypatch):
+    scanner(monkeypatch, FOUND)
+    chat.tg.delete_message.side_effect = [bot.RetryAfter(0), True]
+    chat.tg.restrict_chat_member.side_effect = [bot.RetryAfter(0), True]
+    await handle(chat, gif())
+    assert chat.tg.delete_message.await_count == 2
+    assert chat.tg.restrict_chat_member.await_count == 2
+    assert chat.store.warn_count(-100, 51) == 1
+
+
+@pytest.mark.asyncio
+async def test_long_limit_is_not_retried_early(chat):
+    chat.tg.delete_message.side_effect = bot.RetryAfter(40)
+    with pytest.raises(bot.RetryAfter):
+        await bot._mod_delete(chat.tg, -100, 1)
+    chat.tg.delete_message.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_retry_respects_new_admin_restriction(chat):
+    chat.tg.restrict_chat_member.side_effect = bot.RetryAfter(0)
+    chat.tg.get_chat_member.return_value = NS(status='restricted', until_date=123)
+    assert not await bot._mod_restrict(chat.tg, -100, 51, NS(status='member'), bot._tg_until(3600))
+    chat.tg.restrict_chat_member.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_timeout_checks_actual_mute_before_counting(chat, monkeypatch):
+    scanner(monkeypatch, FOUND)
+
+    async def lost_reply(*args, **kwargs):
+        chat.tg.get_chat_member.return_value = NS(status='restricted', until_date=kwargs['until_date'])
+        raise bot._TelegramTimedOut()
+
+    chat.tg.restrict_chat_member.side_effect = lost_reply
+    await handle(chat, gif())
+    chat.tg.restrict_chat_member.assert_awaited_once()
+    assert chat.store.warn_count(-100, 51) == 1
+
+
+@pytest.mark.asyncio
+async def test_positive_preview_only_requests_review(chat, monkeypatch):
+    preview = NS(file_id='cover')
+    message = gif()
+    message.has_media_spoiler = True
+    message.animation.file_size = media.MAX_BYTES + 1
+    message.animation.thumbnail = preview
+    detector = media.MediaScanner()
+    monkeypatch.setattr(detector, '_check_downloadable', AsyncMock(return_value=media.Scan(
+        'checked', 'nsfw', score=.99, hashes=('1' * 64,))))
+    monkeypatch.setattr(bot, '_moderation_media_scanner', detector)
+    await handle(chat, message)
+    assert not bot._mod_recent_media_row(-100, 1)['hashes']
+    assert any('ручная оценка' in text for text in admin_texts(chat))
+    chat.tg.delete_message.assert_not_awaited()
+    chat.tg.restrict_chat_member.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_scan_coalesces_duplicates_and_invalidates_after_model_load(monkeypatch):
+    detector = media.MediaScanner()
+    tg = NS(get_file=AsyncMock(return_value=NS(file_size=20, download_to_drive=AsyncMock())))
+    monkeypatch.setattr(media, 'run_worker', lambda *args: media.Scan('checked'))
+    await asyncio.gather(detector.check(tg, gif()), detector.check(tg, gif()))
+    tg.get_file.assert_awaited_once()
+    detector.rating_paths = ('big', 'small')
+    await detector.check(tg, gif())
+    assert tg.get_file.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_failed_delete_not_counted_or_forgotten(chat):
+    message = gif()
+    bot._mod_remember_media(-100, message, 'g1', [])
+    chat.tg.delete_message.side_effect = [False, True]
+    entry = {'file_ids': ['g1'], 'category': 'nsfw'}
+    assert await bot._mod_media_sweep(chat.tg, entry) == 0
+    assert not bot._mod_recent_media_row(-100, 1)['handled']
+    assert await bot._mod_media_sweep(chat.tg, entry) == 1
+    assert chat.store.warn_count(-100, 51) == 1
+
+
+def test_stats_explain_disabled_detector(chat, monkeypatch):
+    monkeypatch.setattr(bot, '_low_memory_mode', lambda: True)
+    assert 'отключена из-за экономии памяти' in bot._moderation_stats_text()

@@ -186,6 +186,7 @@ async def test_inflight_delete_refused_is_not_logged_as_deleted(tmp_path, monkey
     store.set_chat(-100, True)
     store.set_mode('active')
     monkeypatch.setattr(bot, 'chat_moderation', store)
+    monkeypatch.setattr(bot, 'feature_enabled', lambda key: True)
     monkeypatch.setattr(bot, '_mod_admin_exempt', AsyncMock(return_value=False))
     tg = NS(delete_message=AsyncMock(side_effect=BadRequest('Message can\'t be deleted')))
     message = NS(chat_id=-100, message_id=5)

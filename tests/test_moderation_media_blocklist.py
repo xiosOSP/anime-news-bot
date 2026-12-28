@@ -849,3 +849,58 @@ async def test_pack_block_comes_with_an_undo_button(chat):
     assert len(undo) == 1
     await press(chat, undo[0])
     assert not chat.store.find_blocked_media(sticker_set='lewd_pack')
+
+
+@pytest.mark.asyncio
+async def test_feedback_survives_expired_callback_and_missing_keyboard(chat):
+    chat.scanner.return_value = borderline()
+    await send(chat, gif(1, 51, 'g1'))
+    query = NS(data=review_ids(chat)[0], message=NS(chat_id=7), from_user=NS(id=7),
+               answer=AsyncMock(side_effect=bot.BadRequest('query is too old')),
+               edit_message_reply_markup=AsyncMock(side_effect=bot.BadRequest('message not found')))
+    await bot.moderation_callback(NS(callback_query=query), NS(bot=chat.tg))
+    assert deleted(chat) == [1]
+    assert chat.store.warn_count(-100, 51) == 1
+
+
+def test_wrong_feedback_does_not_affect_another_chat(chat):
+    for chat_id in (-100, -200):
+        chat.store.block_media(str(chat_id), chat_id, 'nsfw', ['same'], [], 'admin')
+    bot._mod_unblock_for_review('-100', {'chat_id': -100, 'media': {'file_unique_id': 'same'}})
+    assert not chat.store.find_blocked_media('same', chat_id=-100)
+    assert chat.store.find_blocked_media('same', chat_id=-200)
+
+
+@pytest.mark.asyncio
+async def test_failed_report_does_not_silence_later_copies(chat, monkeypatch):
+    chat.scanner.return_value = borderline()
+    with monkeypatch.context() as patch:
+        patch.setattr(bot, '_mod_send_report', AsyncMock(side_effect=bot.BadRequest('unavailable')))
+        await send(chat, gif(1, 51, 'g1'))
+    assert chat.store.recent_log(1)[0]['action'] == 'отчёт не доставлен'
+    await send(chat, gif(2, 52, 'g1'))
+    assert len(review_ids(chat)) == 1
+
+
+@pytest.mark.asyncio
+async def test_manual_album_review_survives_store_reload_and_chat_activity(chat, monkeypatch):
+    chat.scanner.return_value = borderline(())
+    for i in (1, 2):
+        item = gif(i, 51, f'album-{i}')
+        item.media_group_id = 'waiting-for-admin'
+        await send(chat, item)
+    assert len(review_ids(chat)) == 1
+    bot._moderation_windows.clear()
+    saved = bot.ChatModerationStore(chat.store.path)
+    monkeypatch.setattr(bot, 'chat_moderation', saved)
+    await press(chat, review_ids(chat)[0])
+    assert sorted(deleted(chat)) == [1, 2]
+    assert saved.warn_count(-100, 51) == 1
+
+
+def test_repeated_intro_does_not_match_an_entire_movie():
+    intro, other = 123, 2 ** 256 - 1
+    assert not media.hashes_match([intro, intro], [intro, other])
+    assert not media.hashes_match([intro, intro + 1], [intro, other])
+    assert not media.hashes_match([intro, other], [intro, intro])
+    assert media.hashes_match([intro, other], [other, intro])

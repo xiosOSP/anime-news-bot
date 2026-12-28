@@ -131,7 +131,7 @@ from news_stories import (
     normalize_title,
 )
 import video_download
-from moderation_media import (MediaScanner, ensure_rating_models, hashes_match,
+from moderation_media import (EXPLICIT_AUTO_THRESHOLD, MediaScanner, ensure_rating_models, hashes_match,
                               media_attachment, media_confidence,
                               parse_hashes,
                               media_evidence, probe as media_probe,
@@ -2421,13 +2421,14 @@ async def _mod_rate_pause(bot: Bot, message, user_id: int, name: str, text: str,
     chat_id = int(message.chat_id)
     if chat_moderation is None or await _mod_admin_exempt(bot, message):
         return ''
+    outcome['removed'] = False
     if state == 'inflight':
         if chat_moderation.mode != 'active':
             return ''
         # В журнал «удалено» пишем только при подтверждении Telegram: при
         # отказе (нет прав у бота) сообщение осталось, и запись была бы ложью.
         try:
-            ok = await bot.delete_message(chat_id, message.message_id) is not False
+            ok = await _mod_delete(bot, chat_id, message.message_id) is not False
             verdict = 'удалено: тот же залп' if ok else 'не удалено: Telegram отказал'
         except TelegramError as exc:
             ok, verdict = False, f'не удалено: {type(exc).__name__}'
@@ -2445,15 +2446,14 @@ async def _mod_rate_pause(bot: Bot, message, user_id: int, name: str, text: str,
         return await _mod_enforce(
             bot, message, 'flood',
             f'{reason}; {pauses}-я пауза за {MODERATION_RATE_ESCALATE_WINDOW_SEC // 60} минут',
-            'антифлуд')
+            'антифлуд', outcome=outcome)
     if chat_moderation.mode != 'active':
         chat_moderation.log_decision(chat_id, user_id, name, 'flood', 'observe:пауза',
                                      'антифлуд', reason, text)
         return 'режим наблюдения: пауза не выдана'
     done = []
-    outcome['removed'] = False
     try:
-        if await bot.delete_message(chat_id, message.message_id) is not False:
+        if await _mod_delete(bot, chat_id, message.message_id) is not False:
             done.append('лишнее сообщение удалено')
             outcome['removed'] = True
     except TelegramError as exc:
@@ -2466,9 +2466,7 @@ async def _mod_rate_pause(bot: Bot, message, user_id: int, name: str, text: str,
             # на минуту сняла бы его раньше срока.
             if getattr(member, 'status', '') in ('member',):
                 until = _tg_until(MODERATION_RATE_PAUSE_SEC)
-                result = await bot.restrict_chat_member(
-                    chat_id, user_id, permissions=ChatPermissions.no_permissions(),
-                    until_date=until, use_independent_chat_permissions=True)
+                result = await _mod_restrict(bot, chat_id, user_id, member, until)
                 paused = result is not False
         except TelegramError as exc:
             done.append(f'пауза не выдана ({type(exc).__name__})')
@@ -2476,10 +2474,16 @@ async def _mod_rate_pause(bot: Bot, message, user_id: int, name: str, text: str,
         _mod_rate_after_pause(chat_id, user_id)
         done.append(f'пауза {MODERATION_RATE_PAUSE_SEC} с')
         await _mod_rate_notice(bot, message, user_id, name)
-    chat_moderation.log_decision(chat_id, user_id, name, 'flood',
-                                 'пауза' if paused else 'удалено', 'антифлуд', reason, text)
-    metrics.inc('anime_bot_moderation_actions_total',
-                labels={'action': 'pause' if paused else 'delete', 'category': 'flood'})
+    verdict = 'пауза' if paused else 'удалено'
+    if not outcome['removed']:
+        verdict = 'пауза, не удалено' if paused else 'не удалено'
+        if not any('удаление' in item for item in done):
+            done.append('удаление не подтверждено')
+    chat_moderation.log_decision(chat_id, user_id, name, 'flood', verdict,
+                                 'антифлуд', reason + ' — ' + ', '.join(done), text)
+    if paused or outcome['removed']:
+        metrics.inc('anime_bot_moderation_actions_total',
+                    labels={'action': 'pause' if paused else 'delete', 'category': 'flood'})
     return ', '.join(done)
 
 
@@ -3133,6 +3137,7 @@ class ChatModerationStore:
                     'hashes': [str(h)[:64] for h in (media.get('hashes') or ())][:MODERATION_MEDIA_HASHES_MAX],
                     'version': str(media.get('version') or '')[:64],
                     'blocked_id': str(media.get('blocked_id') or '')[:40],
+                    'group': str(media.get('group') or '')[:64],
                     'severity': int(media.get('severity') or 2),
                     'message_id': int(media.get('message_id') or 0),
                     'thread_id': (media.get('thread_id')
@@ -3203,7 +3208,7 @@ class ChatModerationStore:
                 return {}
             return dict(copy.deepcopy(row), id=entry_id)
 
-    def unblock_media(self, entry_id: str, file_ids=(), hashes=(), sticker_set: str = '') -> int:
+    def unblock_media(self, entry_id: str, file_ids=(), hashes=(), sticker_set: str = '', chat_id=None) -> int:
         """Убрать запись и всё, что узнаёт это же медиа. Вернуть число записей.
 
         Копию удаляет запись, заведённая по другому отчёту, — «❌ Ошибка» на
@@ -3213,9 +3218,9 @@ class ChatModerationStore:
         with self._lock:
             blocklist = self._data.get('media_blocklist', {})
             doomed = [key for key, row in blocklist.items()
-                      if key == entry_id or file_ids & set(row.get('file_ids') or ())
+                      if self._in_scope(row, chat_id) and (key == entry_id or file_ids & set(row.get('file_ids') or ())
                       or (sticker_set and row.get('sticker_set') == sticker_set)
-                      or (hashes and hashes_match(hashes, row.get('hashes') or ()))]
+                      or (hashes and hashes_match(hashes, row.get('hashes') or ())))]
             if not doomed:
                 return 0
             before = self._checkpoint('media_blocklist')
@@ -3312,15 +3317,17 @@ class ChatModerationStore:
                         or (ours and hashes_match(ours, theirs)))
                    for row, theirs in zip(rows, index))
 
-    def blocked_media_count(self) -> int:
+    def blocked_media_count(self, chat_id=None) -> int:
         with self._lock:
-            return len(self._data.get('media_blocklist', {}))
+            rows = self._data.get('media_blocklist', {})
+            return len(rows) if chat_id is None else sum(self._in_scope(row, chat_id) for row in rows.values())
 
-    def blocked_media_entries(self, limit: int = 10) -> list:
+    def blocked_media_entries(self, limit: int = 10, chat_id=None) -> list:
         """Последние записи чёрного списка, новые первыми: [(id, запись)]."""
         with self._lock:
             rows = list(self._data.get('media_blocklist', {}).items())
-        return [(key, copy.deepcopy(row)) for key, row in reversed(rows)][:max(0, limit)]
+        return [(key, copy.deepcopy(row)) for key, row in reversed(rows)
+                if self._in_scope(row, chat_id)][:max(0, limit)]
 
     def blocked_media_by_digest(self, digest: str) -> str:
         """id записи по короткому отпечатку из кнопки (в callback_data нет места
@@ -30975,6 +30982,8 @@ def _doctor_env_conflicts() -> list[tuple[str, bool, str]]:
         rows.append(('MODERATION_MEDIA_MEMORY_MB', False,
                      f'{requested_memory} МБ детектору не хватит; применён минимум '
                      f'{WORKER_MEMORY_MB_MIN} МБ'))
+    if MODERATION_MEDIA_ENABLED and _low_memory_mode():
+        rows.append(('Проверка медиа', False, 'Экономный режим отключил детектор, доступен чёрный список'))
     if not MODERATION_MEDIA_ENABLED:
         rows.append(('Проверка медиа', False,
                      'MODERATION_MEDIA_ENABLED выключает проверку: 18+ бот не увидит'))
@@ -32664,7 +32673,7 @@ MODERATION_LLM_AUTO_THRESHOLDS = {
     'raid': .96, 'nsfw': .96, 'hate': .95, 'toxic_admin': .95,
     'toxic': .95, 'aggression': .96, 'spam': .96, 'belittling': .97,
 }
-MODERATION_MEDIA_AUTO_THRESHOLDS = {'nsfw': .90, 'spoiler_16': .92}
+MODERATION_MEDIA_AUTO_THRESHOLDS = {'nsfw': EXPLICIT_AUTO_THRESHOLD, 'spoiler_16': .92}
 # 16+ в чате разрешено: наказание и удаление — только за 18+ (решение админов,
 # октябрь 2026). Бельё, купальники и ягодицы в аниме-чате — обычный фансервис,
 # а предупреждения за них были самой шумной санкцией бота. Находку 16+, в
@@ -32902,7 +32911,8 @@ def _mod_blocked_reason(entry: dict) -> str:
 
 async def _mod_enforce(bot: Bot, message, category: str, reason: str, source: str, *,
                        report: bool = True, logged_text: str = '', severity: int = 2,
-                       delete_only: bool = False, force_delete: bool = False) -> str:
+                       delete_only: bool = False, force_delete: bool = False,
+                       outcome: Optional[dict] = None) -> str:
     """Санкция по готовому вердикту — тем же путём, что автоматическая.
 
     force_delete — удалить, даже если сама категория сейчас не наказывается
@@ -32913,15 +32923,21 @@ async def _mod_enforce(bot: Bot, message, category: str, reason: str, source: st
     if category == 'spoiler_16' and getattr(message, 'has_media_spoiler', False):
         return ''
     user_id, name = _mod_actor(message)
-    decision = _mod_decide(category, severity, chat_moderation.warn_count(message.chat_id, user_id))
-    if decision.get('action', 'none') == 'none' and not force_delete:
-        return ''
-    if delete_only or force_delete:
-        decision = {'action': 'delete', 'delete': True, 'human': decision.get('human')}
-    decision.update(severity=severity, confidence=1.0, confidence_threshold=1.0,
-                    decision_state='auto')
+    identity = (int(message.chat_id), message.message_id)
+    original = _moderation_latest.get(identity)
     async with _moderation_action_lock:
+        if _moderation_latest.get(identity) is not original:
+            return 'сообщение изменено, санкция не выдана'
+        decision = _mod_decide(category, severity, chat_moderation.warn_count(message.chat_id, user_id))
+        if decision.get('action', 'none') == 'none' and not force_delete:
+            return ''
+        if delete_only or force_delete:
+            decision = {'action': 'delete', 'delete': True, 'human': decision.get('human')}
+        decision.update(severity=severity, confidence=1.0, confidence_threshold=1.0,
+                        decision_state='auto')
         applied = await _mod_apply(bot, message, decision, category, reason)
+        if outcome is not None:
+            outcome['removed'] = bool(decision.get('deleted'))
         chat_moderation.log_decision(message.chat_id, user_id, name, category,
                                      decision.get('applied_action', 'none'), source, reason,
                                      logged_text or _mod_message_text(message))
@@ -32931,12 +32947,12 @@ async def _mod_enforce(bot: Bot, message, category: str, reason: str, source: st
 
 
 async def _mod_media_enforce(bot: Bot, message, entry: dict, *, report: bool = True,
-                             delete_only: bool = False) -> str:
+                             delete_only: bool = False, outcome: Optional[dict] = None) -> str:
     """Санкция за медиа из чёрного списка."""
     return await _mod_enforce(bot, message, str(entry.get('category') or 'spoiler_16'),
                               _mod_blocked_reason(entry), MODERATION_BLOCKLIST_SOURCE,
                               report=report, delete_only=delete_only,
-                              force_delete=_mod_admin_16_block(entry))
+                              force_delete=_mod_admin_16_block(entry), outcome=outcome)
 
 
 def _mod_unblock_for_review(review_id: str, review: dict) -> int:
@@ -32947,10 +32963,10 @@ def _mod_unblock_for_review(review_id: str, review: dict) -> int:
     extra_ids = [str(target.get('blocked_id') or '')]
     removed = chat_moderation.unblock_media(
         review_id, [target.get('file_unique_id')], target.get('hashes') or (),
-        str(target.get('sticker_set') or ''))
+        str(target.get('sticker_set') or ''), chat_id=review.get('chat_id'))
     for entry_id in extra_ids:
         if entry_id and entry_id != review_id:
-            removed += chat_moderation.unblock_media(entry_id)
+            removed += chat_moderation.unblock_media(entry_id, chat_id=review.get('chat_id'))
     return removed
 
 
@@ -32990,7 +33006,7 @@ def _mod_blocked_label(entry_id: str, row: dict) -> str:
 
 
 def _mod_message_stub(chat_id: int, user_id: int, message_id: int, *, name: str = '',
-                      thread_id=None):
+                      thread_id=None, group=None):
     """Сообщение, которого уже нет в памяти (отчёт подтвердили через час).
 
     Для удаления и предупреждения нужны только чат, автор и id сообщения.
@@ -33002,7 +33018,7 @@ def _mod_message_stub(chat_id: int, user_id: int, message_id: int, *, name: str 
         from_user=SimpleNamespace(id=user_id, full_name=name or 'участник', is_bot=False)
         if person else None,
         sender_chat=None if person else SimpleNamespace(id=user_id, title=name or 'от имени чата'),
-        media_group_id=None, has_media_spoiler=False, text=None, caption=None, link=None)
+        media_group_id=group, has_media_spoiler=False, text=None, caption=None, link=None)
 
 
 async def _mod_confirm_review(bot: Bot, chat_id: int, review_id: str, review: dict,
@@ -33053,15 +33069,20 @@ async def _mod_confirm_review(bot: Bot, chat_id: int, review_id: str, review: di
             parts.append(' Медиа в чёрном списке: копии будут удаляться сразу.')
     # Файл подменили: осуждённый файл в чёрном списке, но само сообщение — уже
     # другое, и наказывать за него нельзя.
-    if target_row.get('pending') and message_id and not (edited and current is not None
-                                                          and not same_file):
+    replaced = media_category and not same_file and (edited or (
+        current is not None and bool(target_row.get('file_unique_id'))))
+    if replaced:
+        parts.append(' Сообщение изменено после отчёта, санкция не применена.')
+    handled, outcome = False, {}
+    if target_row.get('pending') and message_id and not replaced:
         row = _mod_recent_media_row(chat_id, message_id)
         handled = row is not None and row.get('handled')
         if row is not None:
             row['handled'] = True
         target = None if handled else row['message'] if row is not None else _mod_message_stub(
             chat_id, int(review.get('user_id') or 0), message_id,
-            name=str(target_row.get('name') or ''), thread_id=target_row.get('thread_id'))
+            name=str(target_row.get('name') or ''), thread_id=target_row.get('thread_id'),
+            group=target_row.get('group'))
         # Сообщение могло уже уйти: его удалил поиск копий по другому отчёту.
         if target is None:
             applied = ''
@@ -33070,7 +33091,9 @@ async def _mod_confirm_review(bot: Bot, chat_id: int, review_id: str, review: di
                 bot, target, category, 'Подтверждено админом: ' + str(review.get('reason') or ''),
                 str(review.get('source') or 'админ'), report=False,
                 logged_text=str(review.get('text') or ''),
-                severity=int(target_row.get('severity') or 2))
+                severity=int(target_row.get('severity') or 2), outcome=outcome)
+            if row is not None:
+                row['handled'] = bool(outcome.get('removed'))
         chat_moderation.finish_review_media(review_id)
         if applied:
             parts.append(f' Сообщение: {applied}.')
@@ -33079,7 +33102,8 @@ async def _mod_confirm_review(bot: Bot, chat_id: int, review_id: str, review: di
         if swept:
             parts.append(f' Найдено и убрано копий: {swept}.')
     group = str(target_row.get('group') or '')
-    if group and target_row.get('pending'):
+    if (group and target_row.get('pending') and not replaced and _mod_active(chat_id)
+            and target_row.get('file_unique_id') and (handled or outcome.get('removed'))):
         # Отчёт был один на весь альбом «пограничных» снимков: подтверждение
         # относится ко всем, а не только к тому, по которому пришло письмо.
         removed = await _mod_delete_album_rest(bot, chat_id, int(review.get('user_id') or 0),
@@ -33118,13 +33142,20 @@ async def _mod_media_sweep(bot: Bot, entry: dict, *, skip=None) -> int:
             if exact or hashes_match(row.get('hashes'), hashes):
                 row['handled'] = True
                 found.append((row, not exact))
+    removed = 0
     for row, by_hash in found:
+        outcome = {}
         try:
+            if _mod_recent_media_row(row['message'].chat_id, row['message_id']) is not row:
+                continue
             # Найденное только по сходству кадров удаляем без варна и мута.
-            await _mod_media_enforce(bot, row['message'], entry, delete_only=by_hash)
+            await _mod_media_enforce(bot, row['message'], entry, delete_only=by_hash, outcome=outcome)
         except TelegramError as exc:
             logger.info('Модерация: копия из чёрного списка не обработана (%s)', type(exc).__name__)
-    return len(found)
+        finally:
+            row['handled'] = bool(outcome.get('removed'))
+            removed += int(row['handled'])
+    return removed
 
 
 async def _mod_unjudged_text(bot: Bot, message, category: str, reason: str) -> None:
@@ -33172,27 +33203,83 @@ async def _mod_unjudged_text(bot: Bot, message, category: str, reason: str) -> N
 async def _mod_delete_album_rest(bot: Bot, chat_id: int, user_id: int, group, keep_id) -> int:
     """Удаляет остальные снимки осуждённого альбома, которые уже в чате."""
     removed = 0
-    for row in list(_moderation_windows.get(int(chat_id)) or ()):
+    # Когда админ нажимает кнопку, альбом часто уже выпал из окна диалога.
+    rows = [row for (cid, _), row in _moderation_latest.items()
+            if cid == int(chat_id) and row.get('media_group_id') == group]
+    for row in rows:
         message_id = row.get('message_id')
-        if (row.get('media_group_id') != group or row.get('user_id') != user_id
+        if (_moderation_latest.get((int(chat_id), message_id)) is not row or row.get('user_id') != user_id
                 or message_id in (None, keep_id)):
             continue
         try:
-            await bot.delete_message(chat_id, message_id)
-            removed += 1
+            if await _mod_delete(bot, chat_id, message_id) is not False:
+                removed += 1
         except TelegramError:
             pass
     return removed
 
 
+async def _mod_wait_retry(exc: RetryAfter) -> None:
+    """Не блокировать очередь санкций надолго и не повторять раньше срока."""
+    wait = _retry_after_seconds(exc.retry_after)
+    if wait > 3:
+        raise exc
+    await asyncio.sleep(wait)
+
+
 async def _mod_get_member(bot: Bot, chat_id: int, user_id: int):
-    """Статус участника; один повтор после «подождите» от Telegram."""
     try:
         return await bot.get_chat_member(chat_id, user_id)
     except RetryAfter as exc:
-        wait = exc.retry_after.total_seconds() if isinstance(exc.retry_after, timedelta) else exc.retry_after
-        await asyncio.sleep(min(3.0, max(0.0, float(wait or 0))))
+        await _mod_wait_retry(exc)
         return await bot.get_chat_member(chat_id, user_id)
+
+
+def _mod_active(chat_id: int) -> bool:
+    return bool(chat_moderation is not None and chat_moderation.mode == 'active'
+                and feature_enabled('chat_moderation') and chat_moderation.is_enabled(chat_id))
+
+
+async def _mod_delete(bot: Bot, chat_id: int, message_id):
+    identity = (int(chat_id), message_id)
+    original = _moderation_latest.get(identity)
+    for attempt in range(2):
+        if not _mod_active(chat_id) or _moderation_latest.get(identity) is not original:
+            return False
+        try:
+            return await bot.delete_message(chat_id, message_id)
+        except RetryAfter as exc:
+            if attempt:
+                raise
+            await _mod_wait_retry(exc)
+
+
+async def _mod_restrict(bot: Bot, chat_id: int, user_id: int, member, until):
+    """После короткого лимита сверяем роль и чужие ограничения заново."""
+    def state(row):
+        return (getattr(row, 'status', ''), _mod_until_timestamp(getattr(row, 'until_date', None)),
+                _mod_member_permissions(row))
+
+    for attempt in range(2):
+        if not _mod_active(chat_id) or (until - _tg_now()).total_seconds() <= 30:
+            return False
+        try:
+            return await bot.restrict_chat_member(
+                chat_id, user_id, permissions=ChatPermissions.no_permissions(),
+                until_date=until, use_independent_chat_permissions=True)
+        except RetryAfter as exc:
+            if attempt:
+                raise
+            await _mod_wait_retry(exc)
+            if not _mod_active(chat_id) or state(await _mod_get_member(bot, chat_id, user_id)) != state(member):
+                return False
+        except _TelegramTimedOut:
+            # Ответ мог потеряться после успешного мута. Повторять вслепую нельзя.
+            current = await _mod_get_member(bot, chat_id, user_id)
+            status, end, permissions = state(current)
+            if status == 'restricted' and end == int(until.timestamp()) and not any(permissions.values()):
+                return True
+            raise
 
 
 def _tg_message_gone(exc: BaseException) -> bool:
@@ -33210,6 +33297,8 @@ async def _mod_apply(bot: Bot, message, decision: dict, category: str,
     decision['applied_action'] = 'none'
     if chat_moderation is None:
         return 'хранилище модерации недоступно'
+    identity_key = (chat_id, message.message_id)
+    original = _moderation_latest.get(identity_key)
     if await _mod_admin_exempt(bot, message):
         return 'проверка администрации выключена; решение не применено'
     if chat_moderation.mode == 'observe':
@@ -33254,6 +33343,8 @@ async def _mod_apply(bot: Bot, message, decision: dict, category: str,
         decision['applied_action'] = 'observe:' + action
         return 'режим изменён на наблюдение; санкция не выдана'
 
+    if _moderation_latest.get(identity_key) is not original:
+        return 'сообщение изменено во время проверки, санкция не выдана'
     group = getattr(message, 'media_group_id', None)
     identity = f'{chat_id}:{user_id}:{"album:" + str(group) if group else message.message_id}'
     incident_id = hashlib.sha256(identity.encode()).hexdigest()[:20]
@@ -33274,7 +33365,7 @@ async def _mod_apply(bot: Bot, message, decision: dict, category: str,
     deletion_status = 'confirmed'
     if decision.get('delete'):
         try:
-            if await bot.delete_message(chat_id, message.message_id) is False:
+            if await _mod_delete(bot, chat_id, message.message_id) is False:
                 raise BadRequest('Telegram returned false')
             done.append('сообщение удалено')
             decision['applied_action'] = 'delete'
@@ -33290,13 +33381,20 @@ async def _mod_apply(bot: Bot, message, decision: dict, category: str,
             else:
                 deletion_status = 'failed' if isinstance(exc, BadRequest) else 'unknown'
                 done.append(f'удаление не подтверждено ({type(exc).__name__})')
+    if not existing and not decision.get('deleted') and (
+            not _mod_active(chat_id) or _moderation_latest.get(identity_key) is not original):
+        decision['applied_action'] = 'suppressed'
+        chat_moderation.update_incident(incident_id, status='suppressed', reason=reason)
+        return 'сообщение или режим изменились, санкция не выдана'
     if existing:
+        if deletion_status != 'confirmed':
+            decision['applied_action'] = deletion_status
         return ', '.join(done + ['санкция за это сообщение/альбом уже учтена'])
     if cooldown and action in ('warn', 'mute'):
         chat_moderation.update_incident(incident_id, status='suppressed', reason=reason)
         return ', '.join(done + ['новый варн/мут не выдан: действует интервал между наказаниями'])
 
-    if anonymous and deletion_status != 'confirmed':
+    if (anonymous or action == 'delete') and deletion_status != 'confirmed':
         chat_moderation.update_incident(incident_id, status=deletion_status, reason=reason)
         decision['applied_action'] = deletion_status
         return ', '.join(done)
@@ -33335,9 +33433,7 @@ async def _mod_apply(bot: Bot, message, decision: dict, category: str,
                     previous_mute_id=previous_mute.get('incident_id', ''), minutes=minutes,
                     mute_until=int(until.timestamp()), reason=reason):
                 return ', '.join(done + ['мут не выдан: состояние не сохранено'])
-            result = await bot.restrict_chat_member(
-                chat_id, user_id, permissions=ChatPermissions.no_permissions(),
-                until_date=until, use_independent_chat_permissions=True)
+            result = await _mod_restrict(bot, chat_id, user_id, member, until)
             if result is False:
                 raise BadRequest('Telegram returned false')
             succeeded = True
@@ -33433,6 +33529,8 @@ def _mod_review_id(message, decision: dict, category: str, source: str) -> str:
     user_id, _ = _mod_actor(message)
     seed = (f'{message.chat_id}:{getattr(message, "message_id", 0)}:{user_id}:'
             f'{category}:{source}:{decision.get("action", "")}')
+    if decision.get('decision_state') == 'review' and decision.get('media'):
+        seed += ':' + str(decision['media'].get('version') or '')
     return hashlib.sha256(seed.encode()).hexdigest()[:20]
 
 
@@ -33465,7 +33563,9 @@ async def _mod_report(bot: Bot, message, category: str, decision: dict,
                       reason: str, applied: str, source: str) -> None:
     """Отчёт админам. Для категорий уровня бана — с явной пометкой."""
     user_id, actor_name = _mod_actor(message)
-    if source == MODERATION_BLOCKLIST_SOURCE and decision.get('decision_state') != 'review':
+    if (source == MODERATION_BLOCKLIST_SOURCE and decision.get('deleted')
+            and decision.get('applied_action') not in ('failed', 'unknown')
+            and decision.get('restriction_blocked') != 'unknown_status'):
         # Медиа из чёрного списка уже осуждено — админом или самим ботом, и
         # на тот отчёт уже ответили или могли ответить. Писать о каждой копии
         # заново — это и были десятки одинаковых писем в личке. Удаление
@@ -33488,7 +33588,7 @@ async def _mod_report(bot: Bot, message, category: str, decision: dict,
         # Отчёт на ручную оценку прятать нельзя: без него у сообщения нет
         # кнопок, и оно висит в чате. Раньше вторая пограничная гифка того же
         # участника за минуту молча уходила только в журнал.
-        report_key += (getattr(message, 'message_id', 0),)
+        report_key += (getattr(message, 'message_id', 0), (media_row or {}).get('version', ''))
     if now - _moderation_report_recent.get(report_key, -3600) < 60:
         return
     _moderation_report_recent[report_key] = now
@@ -33547,18 +33647,28 @@ async def _mod_report(bot: Bot, message, category: str, decision: dict,
             str(decision.get('action') or ''), source, reason, message_text, media=media)
     decision['review_id'] = review_id
 
-    if decision.get('decision_state') == 'review' and isinstance(media, dict):
+    if pending and isinstance(media, dict):
         _mod_note_pending(review_id, media, message.chat_id)
     markup = _mod_report_markup(
         message.chat_id, user_id, review_id, incident_id,
         allow_ban=not decision.get('restriction_blocked'),
         sticker_pack=bool(isinstance(media, dict) and media.get('sticker_set')
                           and category in ('nsfw', 'spoiler_16')))
+    delivered = False
     for admin_id in _all_admin_ids():
         try:
             await _mod_send_report(bot, admin_id, text, markup, message, silent)
+            delivered = True
         except TelegramError:
             logger.debug('Модерация: отчёт админу %s не доставлен', admin_id)
+    if pending and not delivered:
+        # Не скрывать копии на 12 часов, если кнопок не получил ни один админ.
+        _moderation_pending_media.pop(review_id, None)
+        _moderation_report_recent.pop(report_key, None)
+        metrics.inc('anime_bot_moderation_skipped_total', labels={'reason': 'review_undelivered'})
+        if chat_moderation is not None:
+            chat_moderation.log_decision(message.chat_id, user_id, actor_name, category,
+                                         'отчёт не доставлен', source, reason, message_text)
 
 
 # Медиа, которое ждёт оценки админа: review_id -> что в нём было. Нужен, чтобы
@@ -33667,7 +33777,7 @@ def _mod_update_fingerprint(chat_id: int, message, text: str, attachment_key: st
     return hashlib.sha256(repr(identity).encode()).hexdigest()
 
 
-_moderation_media_retries: 'OrderedDict[tuple, int]' = OrderedDict()
+_moderation_media_retries: 'OrderedDict[str, int]' = OrderedDict()
 MODERATION_MEDIA_RETRY_MAX = 3
 
 
@@ -33681,7 +33791,9 @@ def _mod_schedule_media_retry(bot: Bot, message, delay: int) -> bool:
     """
     if not MODERATION_MEDIA_ENABLED or int(delay) <= 0:
         return False
-    key = (int(message.chat_id), getattr(message, 'message_id', None))
+    attachment = media_attachment(message)
+    uid = getattr(attachment[0], 'file_unique_id', '') if attachment else ''
+    key = _mod_update_fingerprint(message.chat_id, message, _mod_message_text(message), uid)
     tries = _moderation_media_retries.get(key, 0)
     if tries >= MODERATION_MEDIA_RETRY_MAX:
         return False
@@ -33704,11 +33816,6 @@ async def _mod_media_retry(bot: Bot, message, delay: int) -> None:
     row = _mod_recent_media_row(message.chat_id, getattr(message, 'message_id', None))
     if row is not None and row.get('handled'):
         return                                # уже решено: ✅, чёрный список, поиск копий
-    text = _mod_message_text(message)
-    attachment = media_attachment(message)
-    key = getattr(attachment[0], 'file_unique_id', '') if attachment else ''
-    async with _moderation_update_lock:
-        _moderation_seen_updates.pop(_mod_update_fingerprint(message.chat_id, message, text, key), None)
     from types import SimpleNamespace
     try:
         await moderation_message_handler(
@@ -33758,19 +33865,32 @@ async def moderation_message_handler(update: Update, context: ContextTypes.DEFAU
     repeat_key = hashlib.sha256((_mod_normalize(text) + '\0' + attachment_key).encode()).hexdigest()
     # Update id is stable on Telegram retries. A changed edit is checked again.
     fingerprint = _mod_update_fingerprint(chat.id, message, text, attachment_key)
+    is_retry = bool(getattr(update, 'mod_retry', False))
+    message_id = getattr(message, 'message_id', None)
+    identity = (int(chat.id), message_id)
     async with _moderation_update_lock:
-        if fingerprint in _moderation_seen_updates:
+        previous = _moderation_latest.get(identity)
+        if is_retry:
+            # Таймер старой версии не вправе отменить правку или вернуть старый файл.
+            if not previous or previous.get('fingerprint') != fingerprint:
+                return
+        elif fingerprint in _moderation_seen_updates:
             return
+        if message_id is not None:
+            rows = _moderation_recent_media.get(int(chat.id))
+            if rows:
+                _moderation_recent_media[int(chat.id)] = deque(
+                    (r for r in rows if r.get('message_id') != message_id), maxlen=rows.maxlen)
         _moderation_seen_updates[fingerprint] = time.monotonic()
         while len(_moderation_seen_updates) > 4000:
             _moderation_seen_updates.pop(next(iter(_moderation_seen_updates)))
         _mod_note_message(chat.id, user_id, actor_name, content_text or '[медиа без подписи]',
-                          counts_as_new=getattr(update, 'edited_message', None) is None,
+                          counts_as_new=not is_retry and getattr(update, 'edited_message', None) is None,
                           message_id=getattr(message, 'message_id', None),
                           media_group_id=getattr(message, 'media_group_id', None), repeat_key=repeat_key)
-        message_id = getattr(message, 'message_id', None)
-        checked_row = next((row for row in reversed(_moderation_windows.get(int(chat.id), ()))
-                            if row.get('message_id') == message_id), None) if message_id is not None else None
+        checked_row = _moderation_latest.get(identity)
+        if checked_row is not None:
+            checked_row.update(fingerprint=fingerprint, file_unique_id=attachment_key)
         # Правка — не новое сообщение и темп не тратит.
         # Анонимных админов (sender_chat = сам чат) считать нельзя: у них общее
         # «ведро» на всех, и два администратора набрали бы чужой темп.
@@ -33781,7 +33901,8 @@ async def moderation_message_handler(update: Update, context: ContextTypes.DEFAU
 
     replied = getattr(message, 'reply_to_message', None)
     target = (getattr(getattr(replied, 'from_user', None), 'id', 0) or 0) if getattr(replied, 'sender_chat', None) is None else 0
-    local = _mod_local_check(chat.id, user_id, content_text, reply_to_user=bool(target), repeat_key=repeat_key)
+    local = None if is_retry else _mod_local_check(
+        chat.id, user_id, content_text, reply_to_user=bool(target), repeat_key=repeat_key)
     # Resolve admin targeting only for a potentially insulting reply.
     if target and local is not None:
         try:
@@ -33820,6 +33941,8 @@ async def moderation_message_handler(update: Update, context: ContextTypes.DEFAU
     if attachment is not None and not remove_locally and album_verdict is not None:
         # Альбом уже осуждён по одному из снимков: остальные не ждут очереди.
         local, source = dict(album_verdict), str(album_verdict.get('source') or MODERATION_MEDIA_SOURCE)
+        # Решение распространяется на удаление, но это не тот же файл.
+        local.pop('media', None)
     elif attachment is not None and not remove_locally:
         # Сначала чёрный список по file_id: копия уже осуждённого медиа
         # удаляется сразу, без очереди детектора и без его пограничных оценок.
@@ -33841,6 +33964,8 @@ async def moderation_message_handler(update: Update, context: ContextTypes.DEFAU
                 blocked = _mod_effective_block(await asyncio.to_thread(
                     chat_moderation.find_blocked_media,
                     attachment_key, getattr(media, 'hashes', None) or (), sticker_set, chat.id))
+        if checked_row is not None and _moderation_latest.get(identity) is not checked_row:
+            return
         hashes = [str(h) for h in (getattr(media, 'hashes', None) or ())]
         media_meta = dict(file_unique_id=attachment_key, hashes=hashes,
                           message_id=getattr(message, 'message_id', 0) or 0,
@@ -33854,7 +33979,7 @@ async def moderation_message_handler(update: Update, context: ContextTypes.DEFAU
                 # Копию, найденную только по сходству кадров, запоминаем не по
                 # file_id и наказываем только удалением: похожий отпечаток бывает
                 # у шаблонов-мемов с другой подписью, и мут за это — ошибка.
-                chat_moderation.note_blocked_hit(blocked['id'], '' if by_hash else attachment_key)
+                media_meta['by_hash'] = by_hash
                 media_meta['blocked_id'] = blocked['id']
                 admin_16 = _mod_admin_16_block(blocked)
                 local = dict(category=str(blocked.get('category') or 'spoiler_16'), confident=True,
@@ -33863,18 +33988,13 @@ async def moderation_message_handler(update: Update, context: ContextTypes.DEFAU
                              media=media_meta, source=MODERATION_BLOCKLIST_SOURCE,
                              delete_only=by_hash or admin_16, force_delete=admin_16)
                 source = MODERATION_BLOCKLIST_SOURCE
-                # Удаление 16+ по решению админа касается одного файла: остальные
-                # снимки альбома проверяются сами, а не наследуют вердикт.
-                if album_key is not None and not admin_16:
-                    _moderation_album_verdicts[album_key] = dict(local)
-                    while len(_moderation_album_verdicts) > 500:
-                        _moderation_album_verdicts.popitem(last=False)
         elif media is not None and media.status == 'unchecked' and getattr(media, 'borderline', False):
             # Пограничная находка — вопрос к человеку: отчёт с кнопками, как у
             # любого вердикта на ручную оценку. Раньше это было техническое
             # письмо без кнопок, и все следующие такие же 15 минут молча
             # уходили в журнал — гифка оставалась в чате.
-            category = 'nsfw' if getattr(media, 'near_explicit', 0) else 'spoiler_16'
+            category = ('nsfw' if media.category == 'nsfw' or getattr(media, 'near_explicit', 0)
+                        else 'spoiler_16')
             # Пограничное разрешённое 16+ — не вопрос к админу: решение по нему
             # было бы «ничего», а вердикт по тексту оно бы затёрло.
             if (not human_only_text and not (category == 'spoiler_16' and has_spoiler)
@@ -33893,9 +34013,8 @@ async def moderation_message_handler(update: Update, context: ContextTypes.DEFAU
                 (media.reason if media else 'Локальный детектор отключён')
                 + ('; проверка будет повторена' if scheduled else ''),
                 notify=media is None or (getattr(media, 'review', True) and not scheduled))
-        elif (media.category == 'spoiler_16' and _mod_16_allowed(media.category)
-              and getattr(media, 'near_explicit', 0) and not human_only_text
-              and not getattr(message, 'has_media_spoiler', False)):
+        elif (media.category == 'spoiler_16' and (_mod_16_allowed(media.category) or has_spoiler)
+              and getattr(media, 'near_explicit', 0) and not human_only_text):
             # 16+ разрешено, но рядом были признаки 18+ чуть ниже порога: это
             # не санкция, а вопрос к человеку — как пограничная находка.
             evidence = media_evidence(media)
@@ -33922,10 +34041,6 @@ async def moderation_message_handler(update: Update, context: ContextTypes.DEFAU
                                      + (evidence if evidence else f'кадров {media.frames}')),
                              media=media_meta)
                 source = MODERATION_MEDIA_SOURCE
-                if album_key is not None:
-                    _moderation_album_verdicts[album_key] = dict(local)
-                    while len(_moderation_album_verdicts) > 500:
-                        _moderation_album_verdicts.popitem(last=False)
     if local is None:
         return
     if not local.get('confident'):
@@ -33960,7 +34075,7 @@ async def moderation_message_handler(update: Update, context: ContextTypes.DEFAU
         # message while we wait; its old verdict must not punish the new text.
         latest = (_moderation_latest.get((int(chat.id), getattr(message, 'message_id', None)))
                   if checked_row is not None else None)
-        if latest is not None and latest is not checked_row:
+        if checked_row is not None and latest is not checked_row:
             return
         # Один залп флуда — одно нарушение. Обработчик разбирает сообщения
         # параллельно, и каждое следующее из того же залпа было новым случаем:
@@ -33999,7 +34114,10 @@ async def moderation_message_handler(update: Update, context: ContextTypes.DEFAU
             applied = await _mod_apply(context.bot, message, decision, category, reason)
             chat_moderation.log_decision(chat.id, user_id, actor_name, category,
                                         decision.get('applied_action', 'none'), source, reason, text)
-            if decision.get('applied_action') in MODERATION_MEDIA_BLOCK_ACTIONS:
+            if decision.get('deleted') and source == MODERATION_BLOCKLIST_SOURCE and album_verdict is None:
+                meta = local['media']
+                chat_moderation.note_blocked_hit(meta['blocked_id'], '' if meta.get('by_hash') else attachment_key)
+            if decision.get('deleted'):
                 row = _mod_recent_media_row(chat.id, getattr(message, 'message_id', None))
                 if row is not None:
                     row['handled'] = True
@@ -34007,7 +34125,11 @@ async def moderation_message_handler(update: Update, context: ContextTypes.DEFAU
             # позже, берут готовый вердикт и удаляются каждый сам.
             if album_key is not None and album_verdict is None \
                     and source in (MODERATION_MEDIA_SOURCE, MODERATION_BLOCKLIST_SOURCE) \
-                    and decision.get('delete') and chat_moderation.mode == 'active':
+                    and decision.get('deleted') and chat_moderation.mode == 'active' \
+                    and not local.get('delete_only'):
+                _moderation_album_verdicts[album_key] = dict(local)
+                while len(_moderation_album_verdicts) > 500:
+                    _moderation_album_verdicts.popitem(last=False)
                 await _mod_delete_album_rest(context.bot, chat.id, user_id, album_group,
                                              getattr(message, 'message_id', None))
     media_meta = local.get('media') if isinstance(local.get('media'), dict) else None
@@ -34135,7 +34257,7 @@ async def moderation_command(update, context: ContextTypes.DEFAULT_TYPE):
 async def media_rating_models_job(context: ContextTypes.DEFAULT_TYPE) -> None:
     """Скачать классификаторы рисунка, если их ещё нет."""
     scanner = _moderation_media_scanner
-    if scanner.rating_paths or not MODERATION_MEDIA_RATING:
+    if scanner.rating_paths or not MODERATION_MEDIA_RATING or _low_memory_mode():
         return
     scanner.rating_status = 'загружаются'
     result = await asyncio.to_thread(ensure_rating_models, DATA_DIR / 'models')
@@ -34162,6 +34284,11 @@ async def mediaping_command(update, context: ContextTypes.DEFAULT_TYPE):
             '🛡 Проверка медиа выключена: <code>MODERATION_MEDIA_ENABLED=false</code>.\n'
             'Пока она выключена, 18+ в чате бот не видит вовсе.',
             parse_mode=ParseMode.HTML)
+        return
+    if _low_memory_mode():
+        await update.message.reply_text(
+            '🛡 Экономный режим отключил детектор. Проверьте лимит памяти хостинга и LOW_MEMORY_MODE. '
+            'Чёрный список по ID файла и набору стикеров работает.')
         return
     msg = await update.message.reply_text('🧪 Запускаю детектор на тестовой картинке…')
     scan, details, spent = await asyncio.to_thread(
@@ -34200,6 +34327,14 @@ async def mediaping_command(update, context: ContextTypes.DEFAULT_TYPE):
     await msg.edit_text('\n'.join(lines), parse_mode=ParseMode.HTML)
 
 
+def _mod_command_scope(update):
+    # В личке владельца команды работают с общим списком, в группе — с этой группой.
+    chat = getattr(update, 'effective_chat', None)
+    if getattr(chat, 'type', None) in ('group', 'supergroup'):
+        return chat.id
+    return None
+
+
 @admin_only
 async def modtest_command(update, context: ContextTypes.DEFAULT_TYPE):
     """Прогоняет текст через модерацию, ничего не делая: /modtest <текст>.
@@ -34211,19 +34346,32 @@ async def modtest_command(update, context: ContextTypes.DEFAULT_TYPE):
     text = ' '.join(context.args or '').strip()
     replied = getattr(update.message, 'reply_to_message', None)
     if not text and replied is not None and media_attachment(replied) is not None:
-        scan = await _moderation_media_scanner.check(context.bot, replied) if MODERATION_MEDIA_ENABLED else None
+        scan = (await _moderation_media_scanner.check(context.bot, replied)
+                if MODERATION_MEDIA_ENABLED and not _low_memory_mode() else None)
         attachment = media_attachment(replied)
-        blocked = chat_moderation.find_blocked_media(
+        scope = _mod_command_scope(update)
+        blocked = _mod_effective_block(chat_moderation.find_blocked_media(
             str(getattr(attachment[0], 'file_unique_id', '') or ''),
-            getattr(scan, 'hashes', None) or ()) if chat_moderation is not None else {}
+            getattr(scan, 'hashes', None) or (),
+            str(getattr(getattr(replied, 'sticker', None), 'set_name', None) or ''),
+            chat_id=scope)) if chat_moderation is not None else {}
+        if blocked.get('category') == 'spoiler_16' and getattr(replied, 'has_media_spoiler', False):
+            blocked = {}
         if blocked:
             detail = (f'{_mod_blocked_reason(blocked)}: категория '
                       f'«{MODERATION_RULES.get(blocked.get("category"), {}).get("human", blocked.get("category"))}». '
                       'Такое медиа удаляется сразу, без оценки детектора.')
         elif scan is None or scan.status != 'checked':
             detail = scan.reason if scan else 'Проверка медиа отключена'
+            if scan is None and _low_memory_mode():
+                detail += ' (экономия памяти)'
+            if scan and getattr(scan, 'borderline', False) and (
+                    scan.category == 'nsfw' or getattr(scan, 'near_explicit', 0)):
+                detail += '. Признаки 18+ требуют ручной оценки, автоматического наказания нет.'
         elif not scan.category:
             detail = f'На {scan.frames} проверенных кадрах нагота не обнаружена. Это не гарантия безопасности всего файла.'
+        elif scan.category == 'spoiler_16' and getattr(replied, 'has_media_spoiler', False) and getattr(scan, 'near_explicit', 0):
+            detail = 'Признаки 18+ под спойлером требуют ручной оценки.'
         elif scan.category == 'spoiler_16' and getattr(replied, 'has_media_spoiler', False):
             detail = 'Откровенный контент уже под спойлером — нарушения по этому признаку нет.'
         elif _mod_16_allowed(scan.category):
@@ -34530,7 +34678,7 @@ async def modmiss_command(update, context: ContextTypes.DEFAULT_TYPE):
         # гифки удаляется сразу, копии за последний час — тоже. Сам автор
         # этого сообщения наказания не получает: /modmiss — отметка, не санкция.
         scan = (await _moderation_media_scanner.check(context.bot, reply)
-                if MODERATION_MEDIA_ENABLED else None)
+                if MODERATION_MEDIA_ENABLED and not _low_memory_mode() else None)
         entry = chat_moderation.block_media(
             'miss:' + miss_id, chat.id, category,
             [getattr(attachment[0], 'file_unique_id', '')], getattr(scan, 'hashes', None) or (),
@@ -34560,16 +34708,17 @@ async def modunblock_command(update, context: ContextTypes.DEFAULT_TYPE):
         if pack:
             # /modunblock имя_набора — снять пак, не отправляя его стикер: стикер
             # из заблокированного пака в чате удалится раньше, чем на него ответят.
-            removed = chat_moderation.unblock_media('', sticker_set=pack)
+            removed = chat_moderation.unblock_media('', sticker_set=pack, chat_id=_mod_command_scope(update))
             await update.message.reply_text(
                 f'Набор «{pack}» убран из чёрного списка.' if removed
                 else f'Набора «{pack}» в чёрном списке нет.')
             return
-        entries = chat_moderation.blocked_media_entries(10)
+        scope = _mod_command_scope(update)
+        entries = chat_moderation.blocked_media_entries(10, chat_id=scope)
         if not entries:
             await update.message.reply_text('Чёрный список медиа пуст.')
             return
-        lines = [f'В чёрном списке медиа: {chat_moderation.blocked_media_count()}. Последние:']
+        lines = [f'В чёрном списке медиа: {chat_moderation.blocked_media_count(scope)}. Последние:']
         buttons = []
         for number, (entry_id, row) in enumerate(entries, 1):
             lines.append(f'{number}. {_mod_blocked_label(entry_id, row)}')
@@ -34580,10 +34729,10 @@ async def modunblock_command(update, context: ContextTypes.DEFAULT_TYPE):
                                         reply_markup=InlineKeyboardMarkup(buttons))
         return
     scan = (await _moderation_media_scanner.check(context.bot, reply)
-            if MODERATION_MEDIA_ENABLED else None)
+            if MODERATION_MEDIA_ENABLED and not _low_memory_mode() else None)
     removed = chat_moderation.unblock_media(
         '', [getattr(attachment[0], 'file_unique_id', '')], getattr(scan, 'hashes', None) or (),
-        str(getattr(getattr(reply, 'sticker', None), 'set_name', None) or ''))
+        str(getattr(getattr(reply, 'sticker', None), 'set_name', None) or ''), chat_id=_mod_command_scope(update))
     await update.message.reply_text(
         f'Убрано из чёрного списка записей: {removed}.' if removed
         else 'Этого медиа нет в чёрном списке.')
@@ -34657,14 +34806,21 @@ def _moderation_stats_text() -> str:
     feedback_correct = int(data.get('feedback_correct', 0))
     feedback_wrong = int(data.get('feedback_wrong', 0))
     missed_total = int(data.get('missed_total', 0))
+    media_status = 'отключена'
+    if MODERATION_MEDIA_ENABLED:
+        media_status = 'отключена из-за экономии памяти' if _low_memory_mode() else 'включена'
+    unchecked = sum(time.monotonic() - at <= 3600 for at in _moderation_unchecked_times)
     engines = ('Проверка администрации: ' + ('включена' if chat_moderation.moderate_admins else 'выключена') + '\n'
                + 'Локальные текстовые правила: включены\n'
-               + f'Проверка медиа: {"включена" if MODERATION_MEDIA_ENABLED else "отключена"}\n'
+               + f'Интервал между санкциями: {MODERATION_ACTION_COOLDOWN_SEC} с\n'
+               + f'Проверка медиа: {media_status}\n'
+               + f'Неполных проверок за час (включая повторы): {unchecked}\n'
                + f'Чёрный список медиа: {chat_moderation.blocked_media_count()} '
                  f'(копий удалено молча: {chat_moderation.blocked_media_hits()})\n'
                + html.escape(_moderation_llm_status()))
     if not total:
         return ('🛡 Решений пока не было.\n'
+                f'Режим: <b>{chat_moderation.mode}</b>\n'
                 f'Модерируемых чатов: {len(chat_moderation.enabled_chats())}\n'
                 f'Бюджет модели: {_moderation_llm_budget_left()} из '
                 f'{_moderation_llm_budget_limit()} на сегодня\n{engines}')
@@ -34880,7 +35036,7 @@ async def moderation_callback(update: Update, context: ContextTypes.DEFAULT_TYPE
     reference_id = parts[4] if len(parts) == 5 else ''
     if verb == 'unblk':
         entry_id = chat_moderation.blocked_media_by_digest(reference_id) if chat_moderation else ''
-        removed = chat_moderation.unblock_media(entry_id) if entry_id else 0
+        removed = chat_moderation.unblock_media(entry_id, chat_id=_mod_command_scope(update)) if entry_id else 0
         await query.answer('Убрано из чёрного списка' if removed else 'Этой записи уже нет в списке')
         await query.edit_message_reply_markup(reply_markup=None)
         return True
@@ -34900,9 +35056,12 @@ async def moderation_callback(update: Update, context: ContextTypes.DEFAULT_TYPE
         # Ответить на нажатие сразу: удаление и поиск копий ходят в Telegram,
         # и ответ после них мог опоздать — кнопки оставались, а повторное
         # нажатие говорило «уже сохранена».
-        await query.answer('Записал: решение верное' if verdict == 'correct'
-                           else 'Записал: ложное срабатывание')
-        await query.edit_message_reply_markup(reply_markup=None)
+        # Истёкшая кнопка или удалённый отчёт не отменяют уже записанное решение.
+        with contextlib.suppress(TelegramError):
+            await query.answer('Записал: решение верное' if verdict == 'correct'
+                               else 'Записал: ложное срабатывание')
+        with contextlib.suppress(TelegramError):
+            await query.edit_message_reply_markup(reply_markup=None)
         _moderation_pending_media.pop(reference_id, None)
         if verdict == 'wrong':
             # Ложное срабатывание не должно размножаться через чёрный список.
