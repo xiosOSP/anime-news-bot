@@ -30,8 +30,8 @@ def opinion(monkeypatch, result, flag, covered=0, frames=FRAMES, review=None):
     def fake_rate(pool, paths):
         calls.append(len(pool))
         if review is not None:
-            return (.45, .9, 3, 0, review)
-        return (.999, .9, 3, 3, 3) if flag else (.4, .2, 3, 0, 0)
+            return (.45, .9, 3, 0, review, 0.0)
+        return (.999, .9, 3, 3, 3, 0.0) if flag else (.4, .2, 3, 0, 0, 0.0)
     monkeypatch.setattr(media, 'rate_frames', fake_rate)
     return media.second_opinion(result, frames, covered, paths=PATHS), calls
 
@@ -134,14 +134,14 @@ def test_rate_frames_counts_frames_where_both_models_agree(monkeypatch):
     small = Session([[.25, .7, .05], [.1, .9, 0], [.26, .7, .04]])
     by_path = dict(zip(PATHS, (big, small)))
     monkeypatch.setattr(media, '_rating_session', lambda path: by_path[path])
-    rating, small_rating, rated, hits, review_hits = media.rate_frames(
+    rating, small_rating, rated, hits, review_hits, agreement = media.rate_frames(
         [Image.new('RGB', (8, 8))] * 10, PATHS)
     assert rated == 3 and hits == 1  # .995/.75 да; .989 мало; .991/.74 мало
     # Для ручной оценки: .989/.9 (малая уверена) — да; .991/.74 — большая
     # от .99 при малой от .4 — тоже да.
     assert review_hits == 3
     assert rating == pytest.approx(.995) and small_rating == pytest.approx(.9)
-    assert media.rate_frames([], PATHS) == (0.0, 0.0, 0, 0, 0)
+    assert media.rate_frames([], PATHS) == (0.0, 0.0, 0, 0, 0, 0.0)
 
 
 def detector_with(*items):
@@ -351,7 +351,7 @@ def test_big_model_is_not_loaded_when_the_small_one_is_calm(monkeypatch):
         loaded.append(path)
         return small
     monkeypatch.setattr(media, '_rating_session', session)
-    rating, small_rating, rated, hits, review_hits = media.rate_frames(
+    rating, small_rating, rated, hits, review_hits, agreement = media.rate_frames(
         [Image.new('RGB', (8, 8))] * 10, PATHS)
     assert loaded == [PATHS[1]]
     assert (rating, rated, hits, review_hits) == (0.0, 3, 0, 0)
@@ -361,3 +361,91 @@ def test_big_model_is_not_loaded_when_the_small_one_is_calm(monkeypatch):
 def test_lazy_threshold_is_below_every_rule():
     assert media.LAZY_BIG_BELOW <= min(media.RATING_SMALL_MIN, media.REVIEW_SMALL_MIN,
                                        media.REVIEW_BIG_WITH_SMALL)
+
+
+def test_strong_r18_same_frame_goes_to_human_even_if_16_allowed(monkeypatch):
+    sessions = {path: Session([[.01, .01, .98]]) for path in PATHS}
+    monkeypatch.setattr(media, '_rating_session', sessions.get)
+    result = media.second_opinion(media.Scan('checked', frames=1),
+                                  [Image.new('RGB', (32, 32))], paths=PATHS)
+    assert result.category == 'nsfw' and result.status == 'unchecked'
+    assert result.borderline and not result.agreed and '18+' in result.reason
+
+
+def test_r18_cannot_combine_different_frames(monkeypatch):
+    high, low = [.01, .01, .98], [.99, .01, 0.]
+    sessions = {PATHS[0]: Session([high, low]), PATHS[1]: Session([low, high])}
+    monkeypatch.setattr(media, '_rating_session', sessions.get)
+    assert media.rate_frames([Image.new('RGB', (32, 32))] * 2, PATHS)[-1] == 0
+
+
+@pytest.mark.parametrize('last', [.84, .90, .97])
+def test_gif_does_not_stop_on_weak_explicit_frame(tmp_path, monkeypatch, last):
+    path = tmp_path / 'late.gif'
+    frames = [Image.new('RGB', (16, 16), c) for c in ('green', 'blue', 'red')]
+    frames[0].save(path, save_all=True, append_images=frames[1:])
+    scans = iter([media.Scan('checked', 'nsfw', score=.81),
+                  media.Scan('checked', 'spoiler_16', score=.99),
+                  media.Scan('checked', 'nsfw', score=last)])
+    monkeypatch.setattr(media, 'build_detector', object)
+    monkeypatch.setattr(media, 'scan_frame', lambda *args: next(scans))
+    result = media.scan_file(path, 'animation')
+    assert result.category == 'nsfw' and result.score == last
+    assert result.frames == 3 and result.hits == 2
+    assert '18+ на 2 из 3' in media.media_evidence(result)
+
+
+def test_later_variant_can_cross_threshold():
+    scores = iter([.81, .95])
+    detector = NS(detect=lambda _: [{'class': 'FEMALE_BREAST_EXPOSED', 'score': next(scores)}])
+    result = media.scan_frame(detector, Image.new('RGB', (16, 16)))
+    assert result.category == 'nsfw' and result.score == .95
+
+
+def test_partial_clip_preserves_weak_signal(tmp_path, monkeypatch):
+    path = tmp_path / 'clip.gif'
+    Image.new('RGB', (16, 16)).save(path)
+
+    def damaged(_path):
+        yield Image.new('RGB', (16, 16))
+        raise ValueError('truncated')
+
+    monkeypatch.setattr(media, '_pillow_frames', damaged)
+    monkeypatch.setattr(media, 'build_detector', object)
+    monkeypatch.setattr(media, 'scan_frame', lambda *args: media.Scan('checked', 'nsfw', score=.83))
+    result = media.scan_file(path, 'animation')
+    assert result.status == 'unchecked' and result.category == 'nsfw'
+    assert result.bad_input and result.borderline
+
+
+def test_webm_without_duration_is_read_in_bounded_pass(monkeypatch):
+    import cv2
+    captures = []
+
+    class Clip:
+        def __init__(self, path):
+            self.index = -1
+            self.closed = False
+            captures.append(self)
+
+        def get(self, prop):
+            return 0 if prop == cv2.CAP_PROP_FRAME_COUNT else 30
+
+        def isOpened(self):
+            return True
+
+        def grab(self):
+            self.index += 1
+            return self.index < 30
+
+        def retrieve(self):
+            return True, np.full((2, 2, 3), self.index, dtype=np.uint8)
+
+        def release(self):
+            self.closed = True
+
+    monkeypatch.setattr(cv2, 'VideoCapture', Clip)
+    frames = list(media._video_frames('tiny.webm'))
+    assert len(frames) == media.MAX_FRAMES
+    assert frames[-1].getpixel((0, 0)) == (29, 29, 29)
+    assert len(captures) == 2 and all(c.closed for c in captures)

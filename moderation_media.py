@@ -34,7 +34,9 @@ WORKER_MEMORY_MB_MIN = 1024
 WORKER_MEMORY_MB_DEFAULT = 2048
 WORKER_MEMORY_ENV = 'MEDIA_WORKER_MEMORY_MB'
 MAX_PIXELS = 16_000_000
-MAX_FRAMES = 16
+MAX_FRAMES = 24
+EXPLICIT_AUTO_THRESHOLD = .90
+R18_REVIEW_THRESHOLD = .90
 MAX_DURATION = 180
 EXPLICIT = {'FEMALE_GENITALIA_EXPOSED', 'MALE_GENITALIA_EXPOSED',
             'ANUS_EXPOSED', 'FEMALE_BREAST_EXPOSED'}
@@ -126,7 +128,8 @@ def classify_detections(detections, explicit_threshold=.80, suggestive_threshold
         if label in EXPLICIT and score >= explicit_threshold:
             if result.category != 'nsfw' or score > result.score:
                 result = Scan('checked', 'nsfw', 'Обнаружена явная нагота: ' + label, score=score)
-        elif label in SUGGESTIVE and score >= suggestive_threshold and result.category != 'nsfw':
+        elif (label in SUGGESTIVE and score >= suggestive_threshold
+              and result.category != 'nsfw' and score > result.score):
             result = Scan('checked', 'spoiler_16', 'Откровенный контент требует спойлера: ' + label, score=score)
     return result
 
@@ -170,7 +173,8 @@ def media_evidence(scan) -> str:
     hits = int(getattr(scan, 'hits', 0) or 0)
     parts = []
     if frames >= 2 and hits:
-        text = f'16+ на {hits} из {frames} кадров'
+        level = '18+' if getattr(scan, 'category', '') == 'nsfw' else '16+'
+        text = f'{level} на {hits} из {frames} кадров'
         near = int(getattr(scan, 'near_explicit', 0) or 0)
         if near:
             text += f', признаки 18+ чуть ниже порога на {near}'
@@ -243,12 +247,22 @@ def hashes_match(candidate, known) -> bool:
     ours, theirs = parse_hashes(candidate), parse_hashes(known)
     if not ours or not theirs:
         return False
-    need = 1 if len(ours) == 1 and len(theirs) == 1 else 2
-    close = 0
+    if len(ours) == len(theirs) == 1:
+        return (ours[0] ^ theirs[0]).bit_count() <= HASH_MATCH_BITS
+    if len(ours) < 2 or len(theirs) < 2:
+        return False
+    # Две разные пары. Десять повторов одной заставки — по-прежнему один кадр.
+    first = None
+    other_left = other_right = False
     for value in ours:
-        if any((value ^ other).bit_count() <= HASH_MATCH_BITS for other in theirs):
-            close += 1
-            if close >= need:
+        for other in theirs:
+            if (value ^ other).bit_count() > HASH_MATCH_BITS:
+                continue
+            if first is None:
+                first = (value, other)
+            other_left |= value != first[0]
+            other_right |= other != first[1]
+            if other_left and other_right:
                 return True
     return False
 
@@ -381,7 +395,7 @@ def _rating_session(path):
     return onnxruntime.InferenceSession(str(path), options, providers=['CPUExecutionProvider'])
 
 
-def rate_frame(session, frame) -> float:
+def _rating_scores(session, frame) -> tuple[float, float]:
     """Доля «не safe» (r15 + r18) у классификатора рисунка."""
     import numpy as np
     from PIL import Image
@@ -389,10 +403,16 @@ def rate_frame(session, frame) -> float:
     data = ((np.asarray(image, dtype=np.float32).transpose(2, 0, 1) / 255.0 - .5) / .5)[None]
     output = np.asarray(session.run(None, {session.get_inputs()[0].name: data})[0][0],
                         dtype=np.float64)
+    if output.shape != (3,) or not np.isfinite(output).all():
+        raise ValueError('invalid rating output')
     if not (output.min() >= 0 and abs(output.sum() - 1) < 1e-3):
         output = np.exp(output - output.max())
         output /= output.sum()
-    return float(max(0.0, min(1.0, 1.0 - output[0])))
+    return float(max(0.0, min(1.0, 1.0 - output[0]))), float(output[2])
+
+
+def rate_frame(session, frame) -> float:
+    return _rating_scores(session, frame)[0]
 
 
 def review_hit(value: float, value_small: float) -> bool:
@@ -403,34 +423,37 @@ def review_hit(value: float, value_small: float) -> bool:
 
 
 def rate_frames(frames, paths):
-    """(rating, rating_small, rated, hits, review_hits) по кадрам из выборки.
+    """(rating, rating_small, rated, hits, review_hits, r18_agreement) по кадрам из выборки.
 
     hits — кадры, где уверены обе модели (санкция только вместе с NudeNet);
     review_hits — кадры, где уверена хотя бы одна (ручная оценка).
     """
     if not frames or not paths:
-        return 0.0, 0.0, 0, 0, 0
-    picked = [frames[index] for index in sample_indices(len(frames), RATING_FRAMES)]
+        return 0.0, 0.0, 0, 0, 0, 0.0
+    limit = 5 if len(frames) >= 16 else RATING_FRAMES
+    picked = [frames[index] for index in sample_indices(len(frames), limit)]
     big_path, small_path = paths
     # Сначала малая модель. Если она ни на одном кадре не дотянула до
     # LAZY_BIG_BELOW, ни санкции, ни ручной оценки не будет при любом ответе
     # большой — и большую (≈150 МБ, пик воркера 594 МБ на ролике 1080p против
     # ~220 МБ без неё) не грузим вовсе. Решения те же; в отчёт идёт rating 0.
     small = _rating_session(small_path)
-    small_values = [rate_frame(small, frame) for frame in picked]
+    small_values = [_rating_scores(small, frame) for frame in picked]
     del small
-    best_small = max(small_values, default=0.0)
+    best_small = max(score for score, _ in small_values)
     if best_small < LAZY_BIG_BELOW:
-        return 0.0, best_small, len(picked), 0, 0
+        return 0.0, best_small, len(picked), 0, 0, 0.0
     big = _rating_session(big_path)
     best = 0.0
     hits = review_hits = 0
-    for frame, value_small in zip(picked, small_values):
-        value = rate_frame(big, frame)
+    agreement = 0.0
+    for frame, (value_small, r18_small) in zip(picked, small_values):
+        value, r18 = _rating_scores(big, frame)
+        agreement = max(agreement, min(r18, r18_small))
         best = max(best, value)
         hits += int(value >= RATING_MIN and value_small >= RATING_SMALL_MIN)
         review_hits += int(review_hit(value, value_small))
-    return best, best_small, len(picked), hits, review_hits
+    return best, best_small, len(picked), hits, review_hits, agreement
 
 
 def rating_flag(rated: int, hits: int) -> bool:
@@ -569,10 +592,36 @@ def _video_frames(path):
         fps = capture.get(cv2.CAP_PROP_FPS)
         width = capture.get(cv2.CAP_PROP_FRAME_WIDTH)
         height = capture.get(cv2.CAP_PROP_FRAME_HEIGHT)
-        if not all(math.isfinite(v) and v > 0 for v in (count, fps, width, height)):
+        if not all(math.isfinite(v) and v > 0 for v in (fps, width, height)):
             raise ValueError('invalid video metadata')
-        if count / fps > MAX_DURATION or width * height > MAX_PIXELS:
+        if width * height > MAX_PIXELS:
+            raise ValueError('video dimensions exceed limit')
+        if not math.isfinite(count) or count <= 0:
+            # У части WebM нет длины в заголовке. Считаем лишь короткие ролики,
+            # без хранения декодированных кадров и без неограниченного прохода.
+            count = 0
+            while count <= 150 and capture.grab():
+                count += 1
+            if not 0 < count <= 150:
+                raise ValueError('unknown video length exceeds scan budget')
+            capture.release()
+            capture = cv2.VideoCapture(str(path))
+            if not capture.isOpened():
+                raise ValueError('cannot reopen video')
+        if count / fps > MAX_DURATION:
             raise ValueError('video dimensions/duration exceed limit')
+        # Короткие WebM/MP4 читаем по порядку, без повторного поиска ключевого кадра.
+        if count <= 150:
+            selected = set(sample_indices(count))
+            for index in range(int(count)):
+                if not capture.grab():
+                    raise ValueError(f'video truncated at frame {index}')
+                if index in selected:
+                    success, frame = capture.retrieve()
+                    if not success:
+                        raise ValueError(f'video frame decoding failed at frame {index}')
+                    yield Image.fromarray(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB))
+            return
         for index in sample_indices(count):
             success, frame = False, None
             # Some Telegram MP4/WebM files decode fine but report that random
@@ -583,8 +632,8 @@ def _video_frames(path):
             if not success:
                 fallback = cv2.VideoCapture(str(path))
                 try:
-                    if fallback.isOpened():
-                        fallback.set(cv2.CAP_PROP_POS_MSEC, 1000.0 * float(index) / float(fps))
+                    if fallback.isOpened() and fallback.set(
+                            cv2.CAP_PROP_POS_MSEC, 1000.0 * float(index) / float(fps)):
                         success, frame = fallback.read()
                 finally:
                     fallback.release()
@@ -617,8 +666,12 @@ def scan_frame(detector, frame, explicit_threshold=.80, suggestive_threshold=.85
         detections = detector.detect(np.asarray(variant)[:, :, ::-1].copy())
         result = classify_detections(detections, explicit_threshold, suggestive_threshold)
         if result.category == 'nsfw':
-            return result
-        if result.category and (not best.category or result.score > best.score):
+            if result.score >= EXPLICIT_AUTO_THRESHOLD:
+                return result
+            if best.category != 'nsfw' or result.score > best.score:
+                best = result
+            continue
+        if result.category and best.category != 'nsfw' and (not best.category or result.score > best.score):
             best = result
         for item in detections:
             try:
@@ -704,6 +757,7 @@ def scan_file(path, kind, explicit_threshold=.80, suggestive_threshold=.85):
     detector = build_detector()  # 320n.onnx is included in the pinned wheel.
     best, count = Scan('checked'), 0
     uncertain = None
+    explicit, explicit_hits = None, 0
     suggestive_frames = 0
     near_explicit_frames = 0
     covered_frames = 0
@@ -721,6 +775,10 @@ def scan_file(path, kind, explicit_threshold=.80, suggestive_threshold=.85):
         except MemoryError:
             raise
         except Exception as exc:
+            if explicit is not None:
+                return replace(explicit, status='unchecked', borderline=True, bad_input=True,
+                               reason=explicit.reason + ', файл проверен частично',
+                               frames=count, hits=explicit_hits, hashes=tuple(hashes))
             return Scan('unchecked', reason=f'Файл не декодируется: {type(exc).__name__}',
                         frames=count, bad_input=True, hashes=tuple(hashes))
         fingerprint = frame_hash(frame)
@@ -735,8 +793,12 @@ def scan_file(path, kind, explicit_threshold=.80, suggestive_threshold=.85):
         near_explicit_frames += int(bool(detection.near_explicit))
         covered_frames += int(bool(detection.covered))
         if detection.category == 'nsfw':
-            return Scan('checked', detection.category, detection.reason, count, detection.score,
-                        hits=1, hashes=tuple(hashes))
+            explicit_hits += 1
+            if explicit is None or detection.score > explicit.score:
+                explicit = detection
+            if explicit.score >= EXPLICIT_AUTO_THRESHOLD:
+                break
+            continue
         if detection.category == 'spoiler_16':
             suggestive_frames += 1
             if not best.category or detection.score > best.score:
@@ -745,6 +807,8 @@ def scan_file(path, kind, explicit_threshold=.80, suggestive_threshold=.85):
             best = detection
         if detection.status == 'unchecked' and (uncertain is None or detection.score > uncertain.score):
             uncertain = detection
+    if explicit is not None:
+        return replace(explicit, frames=count, hits=explicit_hits, hashes=tuple(hashes))
     if not count:
         return Scan('unchecked', reason='Нет декодированных кадров', bad_input=True)
     if best.category == 'spoiler_16' and suggestive_frames < 2 and best.score < min(
@@ -780,9 +844,14 @@ def second_opinion(result, frames, covered_frames=0, paths=None):
     paths = rating_model_paths() if paths is None else paths
     if not paths or not frames or result.category == 'nsfw':
         return result
-    rating, small, rated, hits, review_hits = rate_frames(frames, paths)
+    rating, small, rated, hits, review_hits, agreement = rate_frames(frames, paths)
     result = replace(result, rating=rating, rating_small=small, rated=rated, rating_hits=hits,
                      rating_review_hits=review_hits)
+    if agreement >= R18_REVIEW_THRESHOLD:
+        # Обе модели на одном кадре. Это повод для проверки, не для мута.
+        return replace(result, status='unchecked', category='nsfw', borderline=True,
+                       score=agreement, hits=0,
+                       reason=f'Обе модели рисунка видят 18+ на одном кадре (≥{agreement:.2f}), нужна ручная проверка')
     if not rating_flag(rated, hits):
         if rating_flag(rated, review_hits) and not result.category:
             # Уверена одна модель: не санкция, но и не молчание — вопрос к
@@ -1039,7 +1108,9 @@ class MediaScanner:
 
     async def _check_downloadable(self, bot, item, kind):
         """Download one bounded attachment and run the disposable detector."""
-        key = str(getattr(item, 'file_unique_id', '') or '')
+        uid = str(getattr(item, 'file_unique_id', '') or '')
+        paths = tuple(self.rating_paths or ())
+        key = (uid, kind, paths) if uid else None
         cached = self._cache.get(key)
         if cached and cached[0] > time.monotonic():
             self._cache.move_to_end(key)
@@ -1060,6 +1131,14 @@ class MediaScanner:
                 return Scan('unchecked', reason='Локальная проверка не дождалась очереди',
                             retry_after=40)
             try:
+                # За время ожидания копия могла пройти проверку или детектор встал на паузу.
+                cached = self._cache.get(key)
+                if cached and cached[0] > time.monotonic():
+                    return cached[1]
+                paused = self.paused_for()
+                if paused > 0:
+                    return Scan('unchecked', reason='Детектор на паузе (/mediaping)',
+                                retry_after=int(paused) + 5)
                 try:
                     file = await asyncio.wait_for(bot.get_file(item.file_id), timeout=15)
                     remote_size = getattr(file, 'file_size', None)
@@ -1073,7 +1152,7 @@ class MediaScanner:
                         task = asyncio.create_task(asyncio.to_thread(
                             run_worker, path, kind, self.timeout,
                             self.explicit_threshold, self.suggestive_threshold,
-                            self.memory_mb, self.rating_paths))
+                            self.memory_mb, paths))
                         try:
                             result = await asyncio.shield(task)
                         except asyncio.CancelledError:
@@ -1107,17 +1186,15 @@ class MediaScanner:
             return Scan('unchecked', reason=f'{limit}; превью нет')
         preview_item, preview_kind = preview
         preview_scan = await self._check_downloadable(bot, preview_item, preview_kind)
+        # Отпечаток обложки не идентифицирует весь ролик.
         if preview_scan.status != 'checked':
-            return Scan('unchecked', reason=f'{limit}; превью тоже не проверено: {preview_scan.reason}',
-                        frames=preview_scan.frames, score=preview_scan.score)
+            return replace(preview_scan, hashes=(),
+                           reason=f'{limit}; превью тоже не проверено: {preview_scan.reason}')
         if preview_scan.category:
-            return Scan('unchecked', category=preview_scan.category,
-                        reason=f'{found_prefix}; на превью: {preview_scan.reason}',
-                        frames=preview_scan.frames, score=preview_scan.score,
-                        hashes=tuple(preview_scan.hashes or ()))
+            return replace(preview_scan, status='unchecked', borderline=True, hashes=(),
+                           reason=f'{found_prefix}; на превью: {preview_scan.reason}')
         return Scan('unchecked', reason=f'{limit}; превью чистое, весь файл не проверен',
-                    frames=preview_scan.frames, review=False,
-                    hashes=tuple(preview_scan.hashes or ()))
+                    frames=preview_scan.frames, review=False)
 
     async def check(self, bot, message):
         attachment = media_attachment(message)
@@ -1142,7 +1219,11 @@ class MediaScanner:
         if (getattr(item, 'width', 0) or 0) * (getattr(item, 'height', 0) or 0) > MAX_PIXELS:
             return await self._check_preview_only(bot, message, 'Слишком большое разрешение',
                                                   'Слишком большое разрешение')
-        return await self._check_downloadable(bot, item, kind)
+        result = await self._check_downloadable(bot, item, kind)
+        if result.bad_input and not result.borderline and media_preview_attachment(message):
+            preview = await self._check_preview_only(bot, message, result.reason, result.reason)
+            return replace(preview, hashes=result.hashes, review=result.review or preview.review)
+        return result
 
 if __name__ == '__main__':
     # Keep decoder memory bounded on production Linux; Windows also has input
