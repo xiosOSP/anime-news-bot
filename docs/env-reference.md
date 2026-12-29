@@ -2,7 +2,7 @@
 
 <!-- Файл собран из кода: python tools/env_reference.py. Руками не править. -->
 
-Бот читает 341 переменных. Почти все — точная настройка со значением
+Бот читает 342 переменных. Почти все — точная настройка со значением
 по умолчанию: задавать их нужно, только если дефолт не подошёл.
 
 ## Без чего бот не работает как задумано
@@ -358,6 +358,7 @@
 | `AUTOPOST_AGE_PENALTY_PER_HOUR` | `0.5` | anime_news_bot.py |
 | `AUTO_CYCLE_RETRY_BASE_SEC` | `120` | anime_news_bot.py |
 | `AUTO_CYCLE_RETRY_MAX_SEC` | `900` | anime_news_bot.py |
+| `BACKUP_EXTRA_ADMIN_IDS` | — | anime_news_bot.py |
 | `BACKUP_VERIFY_MAX_FILES` | `2000` | anime_news_bot.py |
 | `BACKUP_VERIFY_MAX_MB` | `64` | anime_news_bot.py |
 | `BOT_TOKEN` | — | anime_news_bot.py |

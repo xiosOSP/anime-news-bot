@@ -465,7 +465,27 @@ class AccountReader:
         dest_dir.mkdir(parents=True, exist_ok=True)
         target = dest_dir / f'tgacc-{channel}-{msg_id}.mp4'
         try:
-            path = await self._guarded(self._require().download_media(msg, file=str(target)))
+            client = self._require()
+            if hasattr(client, 'iter_download'):
+                async def stream():
+                    total = 0
+                    async with client.iter_download(msg.video) as chunks:
+                        with target.open('wb') as out:
+                            async for part in chunks:
+                                total += len(part)
+                                if total > max_bytes:
+                                    return None
+                                out.write(part)
+                    return target
+                path = await self._guarded(stream())
+                if path is None:
+                    target.unlink(missing_ok=True)
+                    return None, 'ролик больше лимита загрузки'
+            else:
+                path = await self._guarded(client.download_media(msg, file=str(target)))
+            if path and Path(path).exists() and Path(path).stat().st_size > max_bytes:
+                target.unlink(missing_ok=True)
+                return None, 'ролик больше лимита загрузки'
         except BaseException:
             # Обрыв или таймаут посреди загрузки: Telethon оставляет недокачанный
             # файл, а ролик бывает в сотни мегабайт — диск хостинга не резиновый.

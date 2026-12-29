@@ -74,21 +74,23 @@ def admin_texts(chat):
 
 @pytest.mark.asyncio
 async def test_retry_is_capped_and_delay_is_clamped(chat, monkeypatch):
-    delays = []
-
-    async def fake(_bot, _message, delay):
-        delays.append(delay)
-    monkeypatch.setattr(bot, '_mod_media_retry', fake)
     message = gif()
-    results = [bot._mod_schedule_media_retry(chat.tg, message, 30) for _ in range(5)]
-    assert results == [True, True, True, False, False]
-    await asyncio.sleep(0)
-    assert delays == [30, 30, 30]
-    # Другое сообщение — свой счётчик; задержка ограничена сверху и снизу.
+    now = asyncio.get_running_loop().time()
+    for _ in range(5):
+        assert bot._mod_schedule_media_retry(chat.tg, message, 30)
+    queue = bot._mod_retry_queue
+    assert len(queue.pending) == 1
+    assert list(bot._moderation_media_retries.values()) == [1]
+    for _ in range(bot.MODERATION_MEDIA_RETRY_MAX - 1):
+        queue.discard((-100, 1))
+        assert bot._mod_schedule_media_retry(chat.tg, message, 30)
+    queue.discard((-100, 1))
+    assert not bot._mod_schedule_media_retry(chat.tg, message, 30)
     assert bot._mod_schedule_media_retry(chat.tg, gif(2), 100000)
     assert bot._mod_schedule_media_retry(chat.tg, gif(3), 1)
-    await asyncio.sleep(0)
-    assert delays[3:] == [900, 5]
+    assert queue.pending[-100, 2][0] - now == pytest.approx(900, abs=1)
+    assert queue.pending[-100, 3][0] - now == pytest.approx(5, abs=1)
+    await bot._cancel_moderation_tasks()
 
 
 @pytest.mark.asyncio

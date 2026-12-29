@@ -339,7 +339,7 @@ def parse_listing_html(
                 for attr in ('data-src', 'data-lazy-src', 'src'):
                     raw = picture.get(attr)
                     if raw:
-                        image = normalize_image(str(raw), link)
+                        image = normalize_image(str(raw), base_url)
                         if image:
                             images.append(image)
                             break
