@@ -100,6 +100,7 @@ class Scan:
     # Кадры, где крупным планом грудь в одежде (FEMALE_BREAST_COVERED, рамка
     # от пятой части кадра): так выглядит фото «декольте на весь экран».
     covered: int = 0
+    preview_only: bool = False
 
 
 def _address_space_peak_mb():
@@ -388,6 +389,7 @@ def rating_model_paths():
 
 def _rating_session(path):
     import onnxruntime
+    onnxruntime.disable_telemetry_events()
     options = onnxruntime.SessionOptions()
     options.enable_cpu_mem_arena = False
     options.intra_op_num_threads = 1
@@ -431,7 +433,17 @@ def rate_frames(frames, paths):
     if not frames or not paths:
         return 0.0, 0.0, 0, 0, 0, 0.0
     limit = 5 if len(frames) >= 16 else RATING_FRAMES
-    picked = [frames[index] for index in sample_indices(len(frames), limit)]
+    indices = sample_indices(len(frames), limit)
+    if len(frames) > MAX_FRAMES:
+        # Keep the regular samples and add one distinctive scene to human review.
+        from PIL import ImageChops
+        thumbs = [f.resize((8, 8)).convert('L') for f in frames]
+        def contrast(i):
+            return sum(ImageChops.difference(thumbs[i], thumbs[i-1]).tobytes())
+        extra = max((i for i in range(1, len(frames)) if i not in indices), key=contrast)
+        if contrast(extra) >= 64 * 32:
+            indices.append(extra)
+    picked = [frames[index] for index in indices]
     big_path, small_path = paths
     # Сначала малая модель. Если она ни на одном кадре не дотянула до
     # LAZY_BIG_BELOW, ни санкции, ни ручной оценки не будет при любом ответе
@@ -524,6 +536,12 @@ def media_preview_attachment(message):
         if preview is not None and getattr(preview, 'file_id', None):
             return preview, 'image'
     return None
+
+
+def video_indices(count, fps):
+    # Long clips only. Cap extra inference and seek work, retain both ends.
+    duration = count / fps
+    return sample_indices(count, min(36, max(MAX_FRAMES, math.ceil(duration / 5))))
 
 
 def sample_indices(count, limit=MAX_FRAMES):
@@ -622,7 +640,7 @@ def _video_frames(path):
                         raise ValueError(f'video frame decoding failed at frame {index}')
                     yield Image.fromarray(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB))
             return
-        for index in sample_indices(count):
+        for index in video_indices(count, fps):
             success, frame = False, None
             # Some Telegram MP4/WebM files decode fine but report that random
             # frame seeking is unsupported. Try timestamp seeking before
@@ -717,6 +735,7 @@ def build_detector():
     подменяем конструктор на время вызова и сразу возвращаем на место.
     """
     import onnxruntime
+    onnxruntime.disable_telemetry_events()
     from nudenet import NudeDetector
     options = onnxruntime.SessionOptions()
     options.enable_cpu_mem_arena = False
@@ -1191,10 +1210,10 @@ class MediaScanner:
             return replace(preview_scan, hashes=(),
                            reason=f'{limit}; превью тоже не проверено: {preview_scan.reason}')
         if preview_scan.category:
-            return replace(preview_scan, status='unchecked', borderline=True, hashes=(),
+            return replace(preview_scan, status='unchecked', borderline=True, hashes=(), preview_only=True,
                            reason=f'{found_prefix}; на превью: {preview_scan.reason}')
         return Scan('unchecked', reason=f'{limit}; превью чистое, весь файл не проверен',
-                    frames=preview_scan.frames, review=False)
+                    frames=preview_scan.frames, review=False, preview_only=True)
 
     async def check(self, bot, message):
         attachment = media_attachment(message)

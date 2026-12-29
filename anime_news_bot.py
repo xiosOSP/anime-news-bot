@@ -30,6 +30,7 @@ import zipfile
 import copy
 import concurrent.futures
 import contextlib
+import weakref
 import time
 import difflib
 import unicodedata
@@ -136,6 +137,7 @@ from moderation_media import (EXPLICIT_AUTO_THRESHOLD, MediaScanner, ensure_rati
                               parse_hashes,
                               media_evidence, probe as media_probe,
                               WORKER_MEMORY_MB_DEFAULT, WORKER_MEMORY_MB_MIN)
+from moderation_queue import RetryQueue
 from moderation_llm import ChatModelClient
 from news_deferral import NewsDeferralStore
 import tg_account as tg_account_mod
@@ -1944,7 +1946,17 @@ _moderation_media_scanner = MediaScanner(
 # Модели (~160 МБ) скачиваются один раз в DATA_DIR/models; без них проверка
 # работает как раньше. Выключить: MODERATION_MEDIA_RATING=false.
 MODERATION_MEDIA_RATING = _env_bool('MODERATION_MEDIA_RATING', True)
-_moderation_action_lock = asyncio.Lock()
+_moderation_action_lock = asyncio.Lock()  # compatibility for existing integrations
+
+
+def _mod_chat_lock(chat_id):
+    """Serialize sanctions and mode changes within one group, never across groups."""
+    loop = asyncio.get_running_loop()
+    locks = _mod_chat_locks.setdefault(loop, weakref.WeakValueDictionary())
+    return locks.setdefault(int(chat_id), asyncio.Lock())
+
+
+_mod_chat_locks = weakref.WeakKeyDictionary()
 _moderation_update_lock = asyncio.Lock()
 _moderation_seen_updates = {}
 _moderation_media_reports = {}
@@ -2019,6 +2031,9 @@ _moderation_album_verdicts: 'OrderedDict[tuple[int, str], dict]' = OrderedDict()
 # Раньше две одинаковые гифки получали разный вердикт: одна удалена, вторая
 # (другая кодировка, оценка чуть ниже порога) осталась висеть.
 _moderation_recent_media: dict[int, deque] = {}
+_mod_retained_copies = OrderedDict()
+_mod_retry_queue = None
+_media_outcomes = OrderedDict()
 # 12 часов, как окно «ждёт оценки»: иначе копии, о которых письма уже не
 # приходят, к моменту «✅ Верно» успевали выпасть из памяти и оставались в чате.
 MODERATION_MEDIA_SWEEP_SEC = max(60, min(86400, _env_int('MODERATION_MEDIA_SWEEP_SEC', 43200)))
@@ -2265,7 +2280,13 @@ def _mod_note_message(chat_id: int, user_id: int, name: str, text: str,
         _moderation_latest[(int(chat_id), message_id)] = row
         _moderation_latest.move_to_end((int(chat_id), message_id))
         while len(_moderation_latest) > MODERATION_LATEST_MAX:
-            _moderation_latest.popitem(last=False)
+            # A small, bounded set of deferred checks still needs its version.
+            oldest = next(iter(_moderation_latest))
+            if (_mod_retry_queue and len(_moderation_latest) > len(_mod_retry_queue.pending) + 1
+                    and (oldest in _mod_retry_queue.pending or oldest == _mod_retry_queue.running)):
+                _moderation_latest.move_to_end(oldest)
+            else:
+                _moderation_latest.popitem(last=False)
     if message_id is not None and any(m.get('message_id') == message_id for m in window):
         counts_as_new = False
     if not counts_as_new:
@@ -2443,6 +2464,14 @@ async def _mod_rate_pause(bot: Bot, message, user_id: int, name: str, text: str,
         # Паузы не помогли: это уже нарушение, и дальше — обычная лестница
         # предупреждение → мут с письмом админам.
         _moderation_rate[f'{chat_id}:{user_id}']['pauses'].clear()
+        if media_attachment(message) and chat_moderation.mode == 'active':
+            # Delete promptly. Choose one personal sanction after the media verdict.
+            outcome['escalation'] = f'{reason}, пауза №{pauses}'
+            try:
+                outcome['removed'] = await _mod_delete(bot, chat_id, message.message_id) is not False
+            except TelegramError as exc:
+                outcome['removed'] = _tg_message_gone(exc)
+            return outcome['escalation']
         return await _mod_enforce(
             bot, message, 'flood',
             f'{reason}; {pauses}-я пауза за {MODERATION_RATE_ESCALATE_WINDOW_SEC // 60} минут',
@@ -3431,6 +3460,15 @@ class ChatModerationStore:
                        and row.get('status') not in ('failed', 'suppressed')
                        for row in self._data.get('incidents', {}).values())
 
+    def can_retry_incident(self, key: str) -> bool:
+        with self._lock:
+            rows = self._data.get('incidents', {})
+            current = rows.get(key, {})
+            return current.get('status') == 'failed' and not any(
+                other != key and row.get('chat_id') == current.get('chat_id')
+                and row.get('user_id') == current.get('user_id')
+                and row.get('at', 0) >= current.get('at', 0) for other, row in rows.items())
+
     def matching_mute(self, chat_id, user_id, until_date: int) -> dict:
         with self._lock:
             for incident_id, row in reversed(list(self._data.get('incidents', {}).items())):
@@ -3443,8 +3481,9 @@ class ChatModerationStore:
     def reserve_incident(self, incident_id: str, chat_id, user_id, category, action) -> bool:
         """Persist intent before Telegram writes; replay never repeats a sanction."""
         with self._lock:
-            before = self._checkpoint('incidents')
+            # Only the dictionary changes on reservation, never existing rows.
             incidents = self._data.setdefault('incidents', {})
+            before = {'incidents': incidents.copy()}
             if incident_id in incidents:
                 return False
             edge = time.time() - MODERATION_WARN_TTL_HOURS * 3600
@@ -3463,10 +3502,12 @@ class ChatModerationStore:
 
     def update_incident(self, incident_id: str, *, add_warning=False, **changes) -> bool:
         with self._lock:
-            before = self._checkpoint('incidents', 'users')
             incident = self._data.get('incidents', {}).get(incident_id)
             if not incident:
                 return False
+            # This update only replaces top-level keys of one incident.
+            original = incident.copy()
+            before = self._checkpoint('users') if add_warning else {}
             incident.update(changes)
             if add_warning:
                 users = self._data.setdefault('users', {})
@@ -3476,6 +3517,7 @@ class ChatModerationStore:
                                              note=str(incident.get('reason', ''))[:200], incident=incident_id))
                 self._prune_locked()
             if not self._save():
+                self._data['incidents'][incident_id] = original
                 self._rollback(before)
                 return False
             return True
@@ -4890,6 +4932,7 @@ class PostQueue:
         # выбрасывание становится нормой, а не исключением, и админ должен
         # видеть его в отчёте, а не только в логе, куда никто не смотрит.
         self.dropped_last_push = 0
+        self.rejected_last_push = 0
         self.dropped_total = 0
         self._inflight: Optional[dict] = None
         self._inflight_owner = None
@@ -4998,9 +5041,10 @@ class PostQueue:
     async def push_many(self, news_list: list[dict]) -> int:
         """Кладёт новости в очередь. Возвращает сколько добавлено.
         Если включён require_image — посты без доступного медиа не попадают в очередь."""
-        if not news_list:
-            return 0
         async with self._lock:
+            self.rejected_last_push = self.dropped_last_push = 0
+            if not news_list:
+                return 0
             old_items = list(self._items)
             self._purge_expired_unlocked()
             now_iso = datetime.now().isoformat()
@@ -5030,7 +5074,9 @@ class PostQueue:
                 if story_registry_id:
                     existing_story_ids.add(story_registry_id)
                 added += 1
+            newcomers = {id(item) for item in self._items[-added:]} if added else set()
             dropped = self._trim_overflow_unlocked()
+            retained = sum(id(item) in newcomers for item in self._items) if dropped else added
             if not self._save():
                 # Очередь — durable handoff. Если новое состояние не записалось,
                 # не притворяемся, что кандидаты приняты: иначе crash потеряет их.
@@ -5040,11 +5086,12 @@ class PostQueue:
                 self.dropped_last_push = 0
                 return 0
             self.dropped_last_push = dropped
+            self.rejected_last_push = added - retained
             if dropped:
                 self.dropped_total += dropped
                 metrics.inc('anime_bot_queue_dropped_total', dropped)
                 logger.info(f"📦 Очередь переполнена, выброшено {dropped} низкоприоритетных постов")
-            return added
+            return retained
 
     def oldest(self) -> Optional[dict]:
         """Запись в голове очереди (или отправляемая сейчас) — для сторожа."""
@@ -5909,7 +5956,6 @@ class BotSettings:
     def last_channel_post_at(self, value: str) -> None:
         self._data['last_channel_post_at'] = str(value)
         self.save()
-        self.save()
 
     @property
     def deepl_month(self) -> str:
@@ -5961,6 +6007,17 @@ class BotSettings:
     def daily_backup(self, value: bool) -> None:
         self._data['daily_backup'] = bool(value)
         self.save()
+
+    @property
+    def backup_receipt(self):
+        value = self._data.get('backup_receipt')
+        return dict(value) if isinstance(value, dict) else {}
+
+    @backup_receipt.setter
+    def backup_receipt(self, value):
+        with self._lock:
+            self._data['backup_receipt'] = dict(value)
+            self.save()
 
     @property
     def last_backup_date(self) -> str:
@@ -17025,6 +17082,13 @@ class ScheduledPosts:
         item = self._items.get(key)
         return item.get('news') if item else None
 
+    def ready_to_publish(self, key, news, expected_time):
+        item = self._items.get(key)
+        return bool(item and item.get('news') is news and expected_time is not None
+                    and self._at(item) == expected_time and expected_time <= datetime.now(timezone.utc)
+                    and item.get('state', 'pending') == 'pending'
+                    and _safe_nonnegative_int(item.get('tries', 0)) < self.MAX_TRIES)
+
     def when(self, key: str) -> Optional[datetime]:
         item = self._items.get(key)
         return self._at(item) if item else None
@@ -17035,6 +17099,8 @@ class ScheduledPosts:
         item = self._items.get(key) or {}
         return {
             'by': item.get('by') or {},
+            **({'confirmed_ids': [v for v in item['confirmed_ids'] if type(v) is int]}
+               if isinstance(item.get('confirmed_ids'), list) else {}),
             'at': self._at(item),
             'tries': _safe_nonnegative_int(item.get('tries', 0)),
             'state': str(item.get('state') or 'pending'),
@@ -17109,11 +17175,13 @@ class ScheduledPosts:
             return False
         return True
 
-    def mark_uncertain(self, key: str) -> bool:
+    def mark_uncertain(self, key: str, message_ids=()) -> bool:
         item = self._items.get(key)
         if not item:
             return False
         item['state'] = 'uncertain'
+        if message_ids:
+            item['confirmed_ids'] = list(message_ids[:20])
         saved = self._save()
         if not saved:
             logger.critical(f'Отложка: uncertain-state {key} не записан на диск')
@@ -17873,6 +17941,15 @@ class LLMKeyHealth:
             return {slot: dict(row) for slot, row in self._data.items()}
 
 
+class TokenReservation(int):
+    """Integer-compatible reservation owned by the day of the API call."""
+
+    def __new__(cls, amount, day):
+        value = super().__new__(cls, amount)
+        value.day = day
+        return value
+
+
 class LLMBudgetStore:
     """Crash-safe дневной бюджет приблизительных/фактических LLM tokens."""
 
@@ -17914,6 +17991,7 @@ class LLMBudgetStore:
             _atomic_write_json(self.path, {'schema_version': 1, **self._data}, indent=2)
         except OSError as e:
             logger.warning(f'LLM budget не сохранён: {e}')
+            metrics.inc('anime_bot_llm_budget_storage_errors_total')
 
     def can_charge(self, estimated_tokens: int) -> bool:
         with self._lock:
@@ -17930,7 +18008,7 @@ class LLMBudgetStore:
                 self._data['tokens'] += amount
                 self._data['calls'] += 1
                 self._save()
-            return amount
+            return TokenReservation(amount, self._data['day'])
 
     def deny(self) -> None:
         with self._lock:
@@ -17946,6 +18024,8 @@ class LLMBudgetStore:
             if actual_tokens is None:
                 return
             self._roll_day()
+            if getattr(reserved, 'day', self._data['day']) != self._data['day']:
+                return
             actual = max(0, int(actual_tokens))
             self._data['tokens'] = max(0, self._data['tokens'] - max(0, int(reserved)) + actual)
             self._save()
@@ -22575,7 +22655,7 @@ async def settings_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 return
             delivery = PublicationBot(context.bot, lambda: pending_posts.mark_channel_sending(key, force=channel_uncertain))
             try:
-                ok = await _prepare_and_send_channel_post(delivery, news)
+                ok = await delivery.run_guarded(_prepare_and_send_channel_post, news, DeliveryUncertain)
             except DeliveryUncertain as e:
                 pending_posts.mark_channel_uncertain(key)
                 if feature_enabled('story_registry') and story_registry is not None:
@@ -22733,9 +22813,9 @@ async def settings_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 return
             delivery = PublicationBot(context.bot, lambda: scheduled_posts.mark_sending(key, force=True))
             try:
-                ok = await _prepare_and_send_channel_post(delivery, news)
+                ok = await delivery.run_guarded(_prepare_and_send_channel_post, news, DeliveryUncertain)
             except DeliveryUncertain as e:
-                scheduled_posts.mark_uncertain(key)
+                scheduled_posts.mark_uncertain(key, delivery.message_ids)
                 await query.answer(
                     '❓ Telegram не подтвердил результат. Проверь канал перед ручным повтором.',
                     show_alert=True)
@@ -22743,7 +22823,7 @@ async def settings_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 return
             except asyncio.CancelledError:
                 if delivery.started:
-                    scheduled_posts.mark_uncertain(key)
+                    scheduled_posts.mark_uncertain(key, delivery.message_ids)
                 raise
             except Exception:
                 logger.exception(f'Ручная отправка отложенного поста упала: {key}')
@@ -23771,6 +23851,8 @@ def _scheduled_overview() -> tuple[str, InlineKeyboardMarkup]:
         state = meta.get('state', 'pending')
         if state == 'uncertain':
             mark, tail = '❓', ' · результат прошлой отправки неизвестен'
+            if meta.get('confirmed_ids'):
+                tail += ' · получены № ' + ', '.join(map(str, meta['confirmed_ids'][:3]))
         elif state == 'sending':
             mark, tail = '📤', ' · отправляется'
         else:
@@ -23922,14 +24004,14 @@ async def publish_scheduled(context: ContextTypes.DEFAULT_TYPE):
         logger.warning("Отложка: хранилище не инициализировано, пропускаю тик")
         return
     total = len(scheduled_posts.all())
-    due = scheduled_posts.due()
+    due = [(key, news, scheduled_posts.when(key)) for key, news in scheduled_posts.due()]
     if not due:
         if total:
             logger.debug(f"Отложка: {total} постов, ни один ещё не созрел")
         return
     logger.info(f"📅 Отложка: {len(due)} из {total} постов пора публиковать")
 
-    for key, news in due:
+    for key, news, due_time in due:
         if _tg_account_media_waits(news):
             # Медиа в аккаунте, а он переподключается: ждём, не тратя попытку.
             # После трёх неудач пост снимается с отложки, а аккаунт обычно
@@ -23949,12 +24031,15 @@ async def publish_scheduled(context: ContextTypes.DEFAULT_TYPE):
             if not guard.acquired:
                 logger.info(f"Пост уже публикуется вручную, пропускаю тик: {key}")
                 continue
-            delivery = PublicationBot(context.bot, lambda: scheduled_posts.mark_sending(key))
+            if not scheduled_posts.ready_to_publish(key, news, due_time):
+                continue
+            delivery = PublicationBot(context.bot, lambda: (
+                scheduled_posts.ready_to_publish(key, news, due_time) and scheduled_posts.mark_sending(key)))
             try:
-                ok = await _prepare_and_send_channel_post(delivery, news)
+                ok = await delivery.run_guarded(_prepare_and_send_channel_post, news, DeliveryUncertain)
                 err = None
             except DeliveryUncertain as e:
-                scheduled_posts.mark_uncertain(key)
+                scheduled_posts.mark_uncertain(key, delivery.message_ids)
                 if feature_enabled('story_registry') and story_registry is not None:
                     await asyncio.to_thread(
                         story_registry.mark_delivery, news, published=True,
@@ -23964,7 +24049,7 @@ async def publish_scheduled(context: ContextTypes.DEFAULT_TYPE):
                 logger.warning(f'Отложенный пост {key}: ambiguous delivery ({e})')
             except asyncio.CancelledError:
                 if delivery.started:
-                    scheduled_posts.mark_uncertain(key)
+                    scheduled_posts.mark_uncertain(key, delivery.message_ids)
                     if feature_enabled('story_registry') and story_registry is not None:
                         await asyncio.to_thread(
                             story_registry.mark_delivery, news, published=True,
@@ -23976,6 +24061,8 @@ async def publish_scheduled(context: ContextTypes.DEFAULT_TYPE):
                 logger.exception(
                     f"Отложенный пост упал с ошибкой: {news.get('title', '')[:60]}")
 
+        if not delivery.started and ok is False and not scheduled_posts.ready_to_publish(key, news, due_time):
+            continue
         if late and ok is not False:
             _sched_late_sent_at = time.time()
         if ok:
@@ -24775,6 +24862,9 @@ async def _check_news_cycle(context: ContextTypes.DEFAULT_TYPE):
                 message += (f"\n⏳ Отложено backpressure-ом: {backpressure_deferred} "
                             f"({backpressure_level})")
             if post_queue.dropped_last_push:
+                rejected = getattr(post_queue, 'rejected_last_push', 0)
+                message += (f"\nОтклонено новых: {rejected}, вытеснено прежних: "
+                            f"{post_queue.dropped_last_push - rejected}")
                 # Это не «отложено», а именно потеряно: пост уже не вернётся.
                 message += (f"\n🗑 Выброшено из переполненной очереди: "
                             f"{post_queue.dropped_last_push}"
@@ -24964,7 +25054,7 @@ async def _autopost_one_from_thread(bot_api) -> Optional[str]:
             return None                  # этот пост прямо сейчас публикует человек
         delivery = PublicationBot(bot_api, lambda: pending_posts.mark_channel_sending(key))
         try:
-            ok = await _prepare_and_send_channel_post(delivery, news)
+            ok = await delivery.run_guarded(_prepare_and_send_channel_post, news, DeliveryUncertain)
         except DeliveryUncertain as e:
             pending_posts.mark_channel_uncertain(key)
             # Пост, скорее всего, вышел (таймаут на загрузке ролика — частый
@@ -27803,7 +27893,9 @@ def _llm_content_key(news: dict) -> str:
     """
     title = normalize_title(str(news.get('title') or ''))
     body = re.sub(r'\s+', ' ', str(news.get('summary') or '')).strip().lower()[:3500]
-    raw = f'{LLM_PROMPT_VERSION}\x00{title}\x00{body}'
+    # A thin feed teaser may introduce entirely different articles.
+    link = normalize_url(str(news.get('link') or '')) if _looks_thin(body) else ''
+    raw = f'{LLM_PROMPT_VERSION}\x00{title}\x00{body}' + ('\x00' + link if link else '')
     return hashlib.sha256(raw.encode('utf-8', errors='ignore')).hexdigest()
 
 
@@ -30892,13 +30984,55 @@ def _data_files() -> list[Path]:
         return []
 
 
-def _backup_manifest(entries: dict, unreadable=()) -> bytes:
+_BACKUP_CRITICAL = frozenset({
+    'bot_settings.json', 'sent_links.json', 'post_queue.json', 'scheduled_posts.json',
+    'pending_posts.json', 'chat_moderation.json',
+})
+
+
+def _backup_recipients():
+    """Always include the owner, opt in only explicit current co-admins."""
+    configured = _env('BACKUP_EXTRA_ADMIN_IDS', '')
+    allowed = {int(v) for v in re.split(r'[,\s]+', configured) if re.fullmatch(r'[0-9]{1,16}', v)}
+    return {ADMIN_ID} | (allowed & set(_all_admin_ids()))
+
+
+def _backup_expected():
+    receipt = getattr(settings, 'backup_receipt', None)
+    known = receipt.get('files', []) if isinstance(receipt, dict) else []
+    required = {f for f in known if isinstance(f, str) and f in _BACKUP_CRITICAL} if isinstance(known, list) else set()
+    # Stores are created lazily. Include files with active state even on day one.
+    for obj, populated in ((settings, '_data'), (scheduled_posts, '_items'),
+                           (post_queue, '_items'), (sent_links, '_set'), (pending_posts, '_items')):
+        path = getattr(obj, 'path', None)
+        if isinstance(path, Path) and path.parent == DATA_DIR and getattr(obj, populated, None):
+            if path.name in _BACKUP_CRITICAL:
+                required.add(path.name)
+    if getattr(chat_moderation, 'path', None) == DATA_DIR / 'chat_moderation.json':
+        if any(chat_moderation._data.get(k) for k in ('chats', 'incidents', 'users')):
+            required.add('chat_moderation.json')
+    return required
+
+
+def _backup_versions():
+    versions = {}
+    for name in _BACKUP_CRITICAL:
+        try:
+            st = (DATA_DIR / name).stat()
+            versions[name] = (st.st_ino, st.st_size, st.st_mtime_ns)
+        except FileNotFoundError:
+            pass
+    return versions
+
+
+def _backup_manifest(entries: dict, unreadable=(), required=()) -> bytes:
     """Опись архива: {имя: (размер, sha256)} и список непрочитанных файлов."""
     return json.dumps({
         'schema_version': 1,
         'files': {name: {'size': int(size), 'sha256': str(digest)}
                   for name, (size, digest) in sorted(entries.items())},
         'unreadable': sorted(str(name) for name in unreadable),
+        'required': sorted(required),
     }, ensure_ascii=False).encode('utf-8')
 
 
@@ -31506,6 +31640,9 @@ def _backup_manifest_issues(zf, names: set) -> list[str]:
         return ['опись архива не читается']
     issues = [f'файл не прочитан при сборке: {str(name)[:80]}'
               for name in manifest.get('unreadable') or ()]
+    for name in manifest.get('required') or ():
+        if not isinstance(name, str) or name not in files:
+            issues.append(f'нет обязательного файла: {str(name)[:80]}')
     for name, meta in files.items():
         if name not in names:
             issues.append(f'нет файла из описи: {str(name)[:80]}')
@@ -31611,6 +31748,7 @@ def _backup_restore_selftest(data: bytes) -> dict:
                 ('scheduled', 'scheduled_posts.json', ScheduledPosts),
                 ('pending', 'pending_posts.json', PendingPosts),
                 ('analytics', 'analytics_events.json', AnalyticsStore),
+                ('moderation', 'chat_moderation.json', ChatModerationStore),
             ]
             for label, filename, cls in loaders:
                 path = root / filename
@@ -31618,6 +31756,9 @@ def _backup_restore_selftest(data: bytes) -> dict:
                     store = cls(path)
                     # История, которая поднялась только из копии или встала на
                     # паузу, — это не восстановление: бот с ней повторил бы посты.
+                    if label == 'moderation' and (store.load_error or getattr(store, '_read_failed', False)):
+                        result['errors'].append('не читается история модерации')
+                        return result
                     if label == 'sent_links' and (store.history_lost or store.restored_from
                                                   or getattr(store, '_read_failed', False)):
                         result['errors'].append('история публикаций в архиве не читается')
@@ -31786,6 +31927,8 @@ def _build_backup_archive() -> Optional[tuple[bytes, str]]:
     entries: dict = {}
     unreadable: list[str] = []
     try:
+        initial = _backup_versions()
+        required = _backup_expected() | set(initial)
         with zipfile.ZipFile(buf, 'w', zipfile.ZIP_DEFLATED) as zf:
             for path in files:
                 # По одному файлу: в памяти — один файл и сам архив, а не все сразу.
@@ -31800,7 +31943,9 @@ def _build_backup_archive() -> Optional[tuple[bytes, str]]:
                 zf.writestr(path.name, raw)
                 entries[path.name] = (len(raw), hashlib.sha256(raw).hexdigest())
                 del raw
-            zf.writestr(BACKUP_MANIFEST_NAME, _backup_manifest(entries, unreadable))
+            current = _backup_versions()
+            unreadable.extend(name for name in _BACKUP_CRITICAL if current.get(name) != initial.get(name))
+            zf.writestr(BACKUP_MANIFEST_NAME, _backup_manifest(entries, unreadable, required))
     except Exception as e:
         logger.error(f"Бэкап: архив не собрался ({e})")
         return None
@@ -31836,7 +31981,7 @@ async def _alert_backup_check_failed(bot: Bot, today: str, stage: str, errors) -
 
 
 async def daily_backup_job(context: ContextTypes.DEFAULT_TYPE):
-    """Раз в сутки присылает архив данных в личку админам.
+    """Раз в сутки присылает архив владельцу и выбранным администраторам.
 
     Именно в личку, а не в канал: внутри история ссылок, ID админов и настройки —
     в публичном канале им не место. Задача крутится ежечасно и срабатывает один
@@ -31844,13 +31989,22 @@ async def daily_backup_job(context: ContextTypes.DEFAULT_TYPE):
     if settings is None or not settings.daily_backup:
         return
     today = _local_now().strftime('%Y-%m-%d')
-    if settings.last_backup_date == today:
+    recipients = _backup_recipients()
+    receipt = getattr(settings, 'backup_receipt', None)
+    same_day = isinstance(receipt, dict) and receipt.get('day') == today
+    if settings.last_backup_date == today and not same_day:
+        return
+    previous = receipt.get('sent') if same_day else []
+    delivered = {v for v in previous if type(v) is int} if isinstance(previous, list) else set()
+    if recipients <= delivered:
         return
     if _local_now().hour < BACKUP_HOUR:
         return
     archive = await asyncio.to_thread(_build_backup_archive)
     if not archive:
         logger.warning("Ежедневный бэкап: нечего архивировать")
+        if _backup_expected():
+            await _alert_backup_check_failed(context.bot, today, 'сборку', ['нет ожидаемых данных'])
         return
     data, filename = archive
     if feature_enabled('backup_verify'):
@@ -31865,29 +32019,39 @@ async def daily_backup_job(context: ContextTypes.DEFAULT_TYPE):
             await _alert_backup_check_failed(context.bot, today, 'проверку восстановления',
                                              restore_check['errors'])
             return
+    try:
+        with zipfile.ZipFile(io.BytesIO(data)) as archive_zip:
+            archived = sorted(_BACKUP_CRITICAL.intersection(archive_zip.namelist()))
+    except zipfile.BadZipFile:
+        archived = sorted(_backup_expected())
     caption = (f'📦 Ежедневный бэкап данных бота\n'
                f'{filename} — {_fmt_size(len(data))}\n'
-               f'Сохрани: при сбросе диска хостинга отсюда восстанавливается всё.')
+               'Архив содержит JSON из корня DATA_DIR. Код, модели и переменные окружения сохраняются отдельно.')
     sent = 0
     failures: list[str] = []
     if len(data) > TELEGRAM_DOCUMENT_LIMIT:
         failures.append(f'архив {_fmt_size(len(data))} больше лимита Telegram '
                         f'{_fmt_size(TELEGRAM_DOCUMENT_LIMIT)}')
     else:
-        for uid in _all_admin_ids():
+        for uid in sorted(recipients - delivered):
+            if uid not in _backup_recipients():
+                continue
             try:
                 await context.bot.send_document(chat_id=uid, document=data,
                                                 filename=filename, caption=caption)
                 sent += 1
+                delivered.add(uid)
+                settings.backup_receipt = dict(day=today, sent=sorted(delivered),
+                                               files=archived)
             except TelegramError as e:
                 logger.warning(f"Бэкап не ушёл админу {uid}: {e}")
                 failures.append(f'{type(e).__name__}: {str(e)[:80]}')
-    if sent:
+    if recipients <= delivered:
         settings.last_backup_date = today
         logger.info(f"📦 Ежедневный бэкап отправлен ({sent} получателей, {_fmt_size(len(data))})")
     else:
         # Не ставим дату: следующий часовой тик попробует снова.
-        logger.error("Ежедневный бэкап не доставлен ни одному админу — повторю позже")
+        logger.error("Бэкап не доставлен %d получателям, повторю позже", len(recipients - delivered))
         # Раз в сутки говорим об этом владельцу: раньше это было только строкой
         # в логе, и бэкап мог не доходить неделями (архив выше лимита Telegram,
         # админ не нажимал /start, сеть).
@@ -31901,7 +32065,10 @@ async def daily_backup_job(context: ContextTypes.DEFAULT_TYPE):
 
 @admin_only
 async def backup_command(update, context: ContextTypes.DEFAULT_TYPE):
-    """Присылает полный архив данных тому админу, который вызвал команду."""
+    """Ручной архив доступен только получателям резервных копий."""
+    if update.effective_user.id not in _backup_recipients():
+        await update.message.reply_text('Копии доступны владельцу и выбранным им администраторам.')
+        return
     await update.message.reply_text("📦 Собираю полный бэкап...")
     archive = await asyncio.to_thread(_build_backup_archive)
     if not archive:
@@ -31917,13 +32084,13 @@ async def backup_command(update, context: ContextTypes.DEFAULT_TYPE):
         if not restore_check['ok']:
             await update.message.reply_text('❌ Архив читается, но restore-test не пройден: ' + '; '.join(restore_check['errors'][:3]))
             return
-    target = update.effective_chat.id if update.effective_chat else update.effective_user.id
+    target = update.effective_user.id
     try:
         await context.bot.send_document(
             chat_id=target,
             document=data,
             filename=filename,
-            caption=f'Полный бэкап данных бота — {_fmt_size(len(data))}',
+            caption=f'Корневые JSON из DATA_DIR — {_fmt_size(len(data))}',
         )
     except TelegramError as e:
         logger.warning(f"Ручной бэкап не отправился: {e}")
@@ -32884,11 +33051,23 @@ async def _mod_media_unchecked(bot: Bot, message, reason: str, *, notify: bool =
 
 def _mod_remember_media(chat_id: int, message, file_unique_id: str, hashes,
                         sticker_set: str = '') -> None:
-    """Запомнить медиа на час: вдруг его осудят позже — тогда удалим и эту копию."""
+    """Хранить полные сообщения недавно, компактные ссылки на открытые дела дольше."""
     rows = _moderation_recent_media.setdefault(int(chat_id), deque(maxlen=300))
     now = time.monotonic()
     while rows and now - rows[0]['at'] > MODERATION_MEDIA_SWEEP_SEC:
         rows.popleft()
+    if len(rows) == rows.maxlen:
+        old = rows[0]
+        if not old['handled'] and _mod_pending_duplicate(old, chat_id):
+            msg = old['message']
+            user, name = _mod_actor(msg)
+            stub = _mod_message_stub(chat_id, user, old['message_id'], name=name,
+                                     group=getattr(msg, 'media_group_id', None))
+            stub.has_media_spoiler = getattr(msg, 'has_media_spoiler', False)
+            _mod_retained_copies[(chat_id, old['message_id'])] = dict(old, message=stub)
+            while len(_mod_retained_copies) > 2000:
+                _mod_retained_copies.popitem(last=False)
+                metrics.inc('anime_bot_moderation_skipped_total', labels={'reason': 'copy_limit'})
     rows.append(dict(message=message, message_id=getattr(message, 'message_id', None),
                      file_unique_id=str(file_unique_id or ''), hashes=list(hashes or ()),
                      sticker_set=str(sticker_set or ''), at=now, handled=False))
@@ -32900,7 +33079,12 @@ def _mod_recent_media_row(chat_id: int, message_id) -> Optional[dict]:
     for row in reversed(_moderation_recent_media.get(int(chat_id), ())):
         if row.get('message_id') == message_id:
             return row
-    return None
+    key = (int(chat_id), message_id)
+    row = _mod_retained_copies.get(key)
+    if row and time.monotonic() - row['at'] > MODERATION_MEDIA_SWEEP_SEC:
+        _mod_retained_copies.pop(key, None)
+        return None
+    return row
 
 
 def _mod_blocked_reason(entry: dict) -> str:
@@ -32925,7 +33109,7 @@ async def _mod_enforce(bot: Bot, message, category: str, reason: str, source: st
     user_id, name = _mod_actor(message)
     identity = (int(message.chat_id), message.message_id)
     original = _moderation_latest.get(identity)
-    async with _moderation_action_lock:
+    async with _mod_chat_lock(message.chat_id):
         if _moderation_latest.get(identity) is not original:
             return 'сообщение изменено, санкция не выдана'
         decision = _mod_decide(category, severity, chat_moderation.warn_count(message.chat_id, user_id))
@@ -32935,6 +33119,8 @@ async def _mod_enforce(bot: Bot, message, category: str, reason: str, source: st
             decision = {'action': 'delete', 'delete': True, 'human': decision.get('human')}
         decision.update(severity=severity, confidence=1.0, confidence_threshold=1.0,
                         decision_state='auto')
+        if outcome and outcome.get('escalation') and outcome.get('removed'):
+            decision['already_deleted'] = True
         applied = await _mod_apply(bot, message, decision, category, reason)
         if outcome is not None:
             outcome['removed'] = bool(decision.get('deleted'))
@@ -33127,7 +33313,13 @@ async def _mod_media_sweep(bot: Bot, entry: dict, *, skip=None) -> int:
     now = time.monotonic()
     found = []
     scope = entry.get('chat_id')
-    for chat_id, rows in list(_moderation_recent_media.items()):
+    candidates = {cid: list(rows) for cid, rows in _moderation_recent_media.items()}
+    for key, row in list(_mod_retained_copies.items()):
+        if row['handled'] or now - row['at'] > MODERATION_MEDIA_SWEEP_SEC:
+            _mod_retained_copies.pop(key, None)
+        else:
+            candidates.setdefault(key[0], []).append(row)
+    for chat_id, rows in candidates.items():
         if not chat_moderation.is_enabled(chat_id):
             continue
         if scope is not None and int(chat_id) != int(scope):
@@ -33351,7 +33543,15 @@ async def _mod_apply(bot: Bot, message, decision: dict, category: str,
     decision['incident_id'] = incident_id
     existing = chat_moderation.incident(incident_id)
     cooldown = _mod_cooldown_active(chat_id, user_id, mark=False)
-    if not existing and not chat_moderation.reserve_incident(
+    if decision.get('retry_id'):
+        if (incident_id != decision['retry_id'] or action != 'mute' or cooldown
+                or getattr(member, 'status', '') != 'member'
+                or not _mod_retry_allowed(existing, incident_id)
+                or not chat_moderation.update_incident(incident_id, status='pending', retryable=False)):
+            return 'Повтор отменён. Проверьте права, статус участника и журнал.'
+        existing = {}
+        decision['already_deleted'] = True
+    if not existing and not decision.get('retry_id') and not chat_moderation.reserve_incident(
             incident_id, chat_id, user_id, category, 'delete' if cooldown else action):
         decision['applied_action'] = 'failed'
         return 'не удалось сохранить решение; санкция не выдана'
@@ -33363,7 +33563,11 @@ async def _mod_apply(bot: Bot, message, decision: dict, category: str,
     elif decision.get('restriction_blocked') == 'unknown_status':
         done.append('Telegram не ответил о статусе участника: только удаление, варн и мут не выданы')
     deletion_status = 'confirmed'
-    if decision.get('delete'):
+    if decision.get('already_deleted'):
+        done.append('сообщение уже удалено')
+        decision['deleted'] = True
+        decision['applied_action'] = 'delete'
+    elif decision.get('delete'):
         try:
             if await _mod_delete(bot, chat_id, message.message_id) is False:
                 raise BadRequest('Telegram returned false')
@@ -33387,6 +33591,14 @@ async def _mod_apply(bot: Bot, message, decision: dict, category: str,
         chat_moderation.update_incident(incident_id, status='suppressed', reason=reason)
         return 'сообщение или режим изменились, санкция не выдана'
     if existing:
+        prior = existing.get('status', 'unknown')
+        if prior != 'confirmed':
+            decision['applied_action'] = prior
+            note = {'failed': 'прошлая попытка не удалась, санкция не подтверждена',
+                    'pending': 'предыдущая попытка не завершена, требуется сверка',
+                    'suppressed': 'предыдущая мера пропущена по правилам чата',
+                    'undone': 'наказание уже отменено'}.get(prior, 'исход неизвестен, требуется сверка')
+            return ', '.join(done + [note])
         if deletion_status != 'confirmed':
             decision['applied_action'] = deletion_status
         return ', '.join(done + ['санкция за это сообщение/альбом уже учтена'])
@@ -33440,13 +33652,19 @@ async def _mod_apply(bot: Bot, message, decision: dict, category: str,
             done.append(f'мут на {minutes} мин')
         except TelegramError as exc:
             status = 'failed' if isinstance(exc, BadRequest) else 'unknown'
-            chat_moderation.update_incident(incident_id, status=status, reason=reason)
-            decision['applied_action'] = status
+            retryable = (status == 'failed' and bool(decision.get('deleted')) and
+                         getattr(member, 'status', '') == 'member' and not decision.get('retry_id'))
+            saved = chat_moderation.update_incident(
+                incident_id, status=status, reason=reason, retryable=retryable,
+                message_id=message.message_id, group=group, deletion_status=deletion_status)
+            decision['retryable'] = retryable and saved
+            decision['applied_action'] = status if saved else 'unknown'
             return ', '.join(done + [f'мут не подтверждён ({type(exc).__name__}); варн не добавлен'])
 
     add_warning = succeeded and action in ('warn', 'mute')
     saved = chat_moderation.update_incident(
-        incident_id, status='confirmed', add_warning=add_warning, reason=reason)
+        incident_id, status='confirmed', add_warning=add_warning, reason=reason,
+        deletion_status=deletion_status if decision.get('delete') else 'skipped')
     if not saved:
         decision['applied_action'] = 'unknown' if action == 'mute' else 'failed'
         return ', '.join(done + ['не удалось записать результат; требуется проверка админа'])
@@ -33534,9 +33752,20 @@ def _mod_review_id(message, decision: dict, category: str, source: str) -> str:
     return hashlib.sha256(seed.encode()).hexdigest()[:20]
 
 
+def _mod_retry_allowed(row, key):
+    """Only explicit refusal after confirmed removal, before any newer measure."""
+    if not (row.get('retryable') and row.get('status') == 'failed' and row.get('action') == 'mute'
+            and row.get('deletion_status') == 'confirmed' and row.get('message_id')
+            and 0 <= time.time() - row.get('at', 0) <= 900
+            and not row.get('ban_status') and chat_moderation is not None
+            and chat_moderation.review(key).get('feedback') != 'wrong'):
+        return False
+    return chat_moderation.can_retry_incident(key)
+
+
 def _mod_report_markup(chat_id: int, user_id: int, review_id: str = '',
                        incident_id: str = '', *, allow_ban: bool = True,
-                       sticker_pack: bool = False) -> InlineKeyboardMarkup:
+                       sticker_pack: bool = False, retryable: bool = False) -> InlineKeyboardMarkup:
     """Feedback is always available; destructive controls require an incident."""
     rows = []
     if review_id:
@@ -33550,6 +33779,10 @@ def _mod_report_markup(chat_id: int, user_id: int, review_id: str = '',
                 '⛔ Весь набор стикеров', callback_data=f'mod:pack:{chat_id}:{user_id}{suffix}')])
     if incident_id:
         suffix = f':{incident_id}'
+        if retryable:
+            rows.append([InlineKeyboardButton(
+                'Повторить мут (15 мин на решение)', callback_data=f'mod:retry:{chat_id}:{user_id}{suffix}')])
+            return InlineKeyboardMarkup(rows)
         actions = [InlineKeyboardButton(
             '↩️ Снять', callback_data=f'mod:undo:{chat_id}:{user_id}{suffix}')]
         if allow_ban and user_id > 0:
@@ -33589,6 +33822,8 @@ async def _mod_report(bot: Bot, message, category: str, decision: dict,
         # кнопок, и оно висит в чате. Раньше вторая пограничная гифка того же
         # участника за минуту молча уходила только в журнал.
         report_key += (getattr(message, 'message_id', 0), (media_row or {}).get('version', ''))
+    if decision.get('retryable'):
+        report_key += (decision.get('incident_id'),)
     if now - _moderation_report_recent.get(report_key, -3600) < 60:
         return
     _moderation_report_recent[report_key] = now
@@ -33600,7 +33835,7 @@ async def _mod_report(bot: Bot, message, category: str, decision: dict,
     if now - started > MODERATION_REPORT_BURST_SEC:
         carried, started, sent, hidden = hidden, now, 0, 0
     ban_level = category in MODERATION_HUMAN_ONLY
-    if sent >= MODERATION_REPORT_BURST_MAX and not ban_level and not pending:
+    if sent >= MODERATION_REPORT_BURST_MAX and not ban_level and not pending and not decision.get('retryable'):
         # Уровень бана не прячем: там решение только за человеком.
         _moderation_report_bursts[burst_key] = (started, sent, hidden + 1)
         return
@@ -33641,17 +33876,25 @@ async def _mod_report(bot: Bot, message, category: str, decision: dict,
     media = decision.get('media')
     if isinstance(media, dict):
         media = dict(media, pending=decision.get('decision_state') == 'review')
-    if chat_moderation is not None:
-        chat_moderation.ensure_review(
+    if chat_moderation is None or not chat_moderation.ensure_review(
             review_id, message.chat_id, user_id, category,
-            str(decision.get('action') or ''), source, reason, message_text, media=media)
+            str(decision.get('action') or ''), source, reason, message_text, media=media):
+        _moderation_report_recent.pop(report_key, None)
+        metrics.inc('anime_bot_moderation_skipped_total', labels={'reason': 'review_storage'})
+        logger.error('Модерация: карточка %s не сохранена', review_id)
+        for admin_id in _all_admin_ids():
+            with contextlib.suppress(TelegramError):
+                await bot.send_message(admin_id, f'⚠️ Не удалось сохранить карточку модерации '
+                                       f'в чате {message.chat_id}, сообщение {message.message_id}. '
+                                       'Проверьте /health и /modlog. Требуется ручная проверка.')
+        return
     decision['review_id'] = review_id
 
     if pending and isinstance(media, dict):
         _mod_note_pending(review_id, media, message.chat_id)
     markup = _mod_report_markup(
         message.chat_id, user_id, review_id, incident_id,
-        allow_ban=not decision.get('restriction_blocked'),
+        allow_ban=not decision.get('restriction_blocked'), retryable=decision.get('retryable', False),
         sticker_pack=bool(isinstance(media, dict) and media.get('sticker_set')
                           and category in ('nsfw', 'spoiler_16')))
     delivered = False
@@ -33789,32 +34032,74 @@ def _mod_schedule_media_retry(bot: Bot, message, delay: int) -> bool:
     насовсем — ровно тогда, когда медиа много. Теперь такое сообщение
     разбирается заново через delay секунд, не больше трёх раз.
     """
+    global _mod_retry_queue
     if not MODERATION_MEDIA_ENABLED or int(delay) <= 0:
         return False
     attachment = media_attachment(message)
     uid = getattr(attachment[0], 'file_unique_id', '') if attachment else ''
     key = _mod_update_fingerprint(message.chat_id, message, _mod_message_text(message), uid)
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return False
+    queue = _mod_retry_queue
+    if queue is None or queue.worker is None or queue.worker.done() or queue.worker.get_loop() is not loop:
+        queue = _mod_retry_queue = RetryQueue()
+    identity = (int(message.chat_id), message.message_id)
+    old = queue.pending.get(identity)
+    if old and old[1] == key:
+        return True
     tries = _moderation_media_retries.get(key, 0)
     if tries >= MODERATION_MEDIA_RETRY_MAX:
         return False
+    if not queue.put(identity, key, max(5, min(int(delay), 900)), _mod_media_retry, bot, message):
+        metrics.inc('anime_bot_moderation_skipped_total', labels={'reason': 'retry_full'})
+        return False
+    if queue.worker not in _moderation_rate_tasks:
+        _moderation_rate_tasks.add(queue.worker)
+        queue.worker.add_done_callback(_moderation_rate_tasks.discard)
     _moderation_media_retries[key] = tries + 1
     _moderation_media_retries.move_to_end(key)
     while len(_moderation_media_retries) > 2000:
         _moderation_media_retries.popitem(last=False)
-    try:
-        task = asyncio.get_running_loop().create_task(
-            _mod_media_retry(bot, message, max(5, min(int(delay), 900))))
-    except RuntimeError:
-        return False
-    _moderation_rate_tasks.add(task)
-    task.add_done_callback(_moderation_rate_tasks.discard)
     return True
+
+
+def _mod_media_outcome(key, kind, status):
+    _media_outcomes[key] = (time.monotonic(), kind, status)
+    _media_outcomes.move_to_end(key)
+    while len(_media_outcomes) > 5000:
+        _media_outcomes.popitem(last=False)
+
+
+def _mod_media_summary():
+    now = time.monotonic()
+    counts = dict(original=0, preview=0, waiting=0, missed=0, blocked=0, resolved=0)
+    formats = {}
+    for at, kind, status in _media_outcomes.values():
+        if now - at <= 3600:
+            counts[status] += 1
+            formats[kind] = formats.get(kind, 0) + 1
+    return (f"Медиа за час (до 5000 версий): оригинал {counts['original']}, "
+            f"превью {counts['preview']}, ждут {counts['waiting']}, "
+            f"пропуск {counts['missed']}, по списку {counts['blocked']}, решено отдельно {counts['resolved']}\n"
+            + ', '.join(f'{k} {v}' for k, v in sorted(formats.items())) + '\n')
+
+
+def _mod_finish_wait(message, status):
+    attachment = media_attachment(message)
+    uid = getattr(attachment[0], 'file_unique_id', '') if attachment else ''
+    key = _mod_update_fingerprint(message.chat_id, message, _mod_message_text(message), uid)
+    previous = _media_outcomes.get(key)
+    if previous and previous[2] == 'waiting':
+        _mod_media_outcome(key, previous[1], status)
 
 
 async def _mod_media_retry(bot: Bot, message, delay: int) -> None:
     await asyncio.sleep(delay)
     row = _mod_recent_media_row(message.chat_id, getattr(message, 'message_id', None))
     if row is not None and row.get('handled'):
+        _mod_finish_wait(message, 'resolved')
         return                                # уже решено: ✅, чёрный список, поиск копий
     from types import SimpleNamespace
     try:
@@ -33825,6 +34110,9 @@ async def _mod_media_retry(bot: Bot, message, delay: int) -> None:
             SimpleNamespace(bot=bot))
     except Exception as exc:
         logger.warning('Модерация: повторная проверка медиа не удалась (%s)', type(exc).__name__)
+    finally:
+        if not _mod_retry_queue or (int(message.chat_id), message.message_id) not in _mod_retry_queue.pending:
+            _mod_finish_wait(message, 'missed')
 
 
 async def moderation_message_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -33877,6 +34165,12 @@ async def moderation_message_handler(update: Update, context: ContextTypes.DEFAU
         elif fingerprint in _moderation_seen_updates:
             return
         if message_id is not None:
+            _mod_retained_copies.pop(identity, None)
+            if _mod_retry_queue is not None:
+                previous_job = _mod_retry_queue.pending.get(identity)
+                if previous_job and previous_job[1] != fingerprint:
+                    _media_outcomes.pop(previous_job[1], None)
+                _mod_retry_queue.discard(identity)
             rows = _moderation_recent_media.get(int(chat.id))
             if rows:
                 _moderation_recent_media[int(chat.id)] = deque(
@@ -33913,23 +34207,25 @@ async def moderation_message_handler(update: Update, context: ContextTypes.DEFAU
         if target_admin or target in _all_admin_ids():
             local = _mod_local_check(chat.id, user_id, content_text, reply_to_user=True,
                                      reply_to_admin=True, repeat_key=repeat_key)
+    rate_outcome: dict = {}
     if rate_over and not (local and local.get('confident') and local.get('category') != 'flood'
                           and int(local.get('severity') or 1) >= 2):
         # Явное нарушение текста (оскорбление, реклама) идёт своим путём даже
         # внутри флуда — его должны увидеть админы. Остальное — пауза.
-        rate_outcome: dict = {}
         await _mod_rate_pause(context.bot, message, user_id, actor_name, text, rate_over,
                               outcome=rate_outcome)
-        if rate_outcome.get('removed') is not False:
+        if rate_outcome.get('removed') is not False and not rate_outcome.get('escalation'):
             return
         # Удалить не вышло — сообщение в чате, и его содержимое проверяем как обычно.
+    if rate_outcome.get('escalation'):
+        local = dict(category='flood', severity=2, confident=True, reason=rate_outcome['escalation'])
     if local is None and attachment is None:
         return
     if await _mod_admin_exempt(context.bot, message):
         return
     source = 'локальные правила'
     media = None
-    remove_locally = bool(local and local.get('confident') and local.get('category') != 'belittling'
+    remove_locally = bool(not rate_outcome.get('escalation') and local and local.get('confident') and local.get('category') != 'belittling'
                           and int(local.get('severity') or 2) >= 2)
     album_group = getattr(message, 'media_group_id', None)
     album_key = (int(chat.id), str(album_group)) if album_group else None
@@ -33973,6 +34269,18 @@ async def moderation_message_handler(update: Update, context: ContextTypes.DEFAU
                           version=repeat_key, sticker_set=sticker_set,
                           group=str(album_group or ''))
         _mod_remember_media(chat.id, message, attachment_key, hashes, sticker_set)
+        status = ('blocked' if blocked else 'preview' if getattr(media, 'preview_only', False)
+                  else 'original' if media and (media.status == 'checked' or
+                       (getattr(media, 'borderline', False) and not getattr(media, 'bad_input', False)))
+                  else 'missed')
+        kind = next((name for name in ('sticker', 'animation', 'video', 'video_note', 'photo', 'document')
+                     if getattr(message, name, None)), attachment[1])
+        if kind == 'sticker':
+            kind = {'image': 'WebP', 'tgs': 'TGS', 'video': 'WebM'}.get(attachment[1], kind)
+        else:
+            kind = {'animation': 'GIF', 'video': 'видео', 'video_note': 'кружки',
+                    'photo': 'фото', 'document': 'файлы'}.get(kind, kind)
+        _mod_media_outcome(fingerprint, kind, status)
         if blocked:
             if not human_only_text and not (blocked.get('category') == 'spoiler_16' and has_spoiler):
                 by_hash = blocked.get('match') == 'hash'
@@ -34009,6 +34317,8 @@ async def moderation_message_handler(update: Update, context: ContextTypes.DEFAU
         elif media is None or media.status == 'unchecked':
             retry = int(getattr(media, 'retry_after', 0) or 0) if media is not None else 0
             scheduled = retry > 0 and _mod_schedule_media_retry(context.bot, message, retry)
+            if scheduled:
+                _mod_media_outcome(fingerprint, kind, 'waiting')
             await _mod_media_unchecked(context.bot, message,
                 (media.reason if media else 'Локальный детектор отключён')
                 + ('; проверка будет повторена' if scheduled else ''),
@@ -34070,7 +34380,15 @@ async def moderation_message_handler(update: Update, context: ContextTypes.DEFAU
     state, confidence, threshold = _mod_decision_state(
         category, source, confidence=local.get('confidence'),
         needs_review=bool(local.get('needs_review')))
-    async with _moderation_action_lock:
+    if rate_outcome.get('escalation'):
+        if category != 'flood':
+            reason = f"{reason} · антифлуд: {rate_outcome['escalation']}"
+        if state == 'review' or local.get('delete_only'):
+            # No personal sanction based on weak visual evidence. The flood is
+            # independently confirmed, retain the review for the human decision.
+            await _mod_enforce(context.bot, message, 'flood', rate_outcome['escalation'],
+                               'антифлуд', outcome=rate_outcome)
+    async with _mod_chat_lock(chat.id):
         # Model/media/admin lookups await I/O. An edit can replace this exact
         # message while we wait; its old verdict must not punish the new text.
         latest = (_moderation_latest.get((int(chat.id), getattr(message, 'message_id', None)))
@@ -34091,6 +34409,8 @@ async def moderation_message_handler(update: Update, context: ContextTypes.DEFAU
         if local.get('delete_only') and (decision.get('action') != 'none'
                                          or local.get('force_delete')):
             decision = {'action': 'delete', 'delete': True, 'human': decision.get('human')}
+        if rate_outcome.get('removed'):
+            decision['already_deleted'] = True
         decision['severity'] = severity
         decision['confidence'] = confidence
         decision['confidence_threshold'] = threshold
@@ -34244,7 +34564,7 @@ async def moderation_command(update, context: ContextTypes.DEFAULT_TYPE):
         return
     # Serialize the switch with sanctions already in progress. A decision still
     # scanning media will recheck the saved switch when it acquires this lock.
-    async with _moderation_action_lock:
+    async with _mod_chat_lock(chat.id):
         saved = chat_moderation.set_chat(chat.id, enabled)
     if not saved:
         await message.reply_text('❌ Не удалось сохранить настройку. Состояние не изменено.')
@@ -34815,6 +35135,7 @@ def _moderation_stats_text() -> str:
                + f'Интервал между санкциями: {MODERATION_ACTION_COOLDOWN_SEC} с\n'
                + f'Проверка медиа: {media_status}\n'
                + f'Неполных проверок за час (включая повторы): {unchecked}\n'
+               + _mod_media_summary()
                + f'Чёрный список медиа: {chat_moderation.blocked_media_count()} '
                  f'(копий удалено молча: {chat_moderation.blocked_media_hits()})\n'
                + html.escape(_moderation_llm_status()))
@@ -35060,12 +35381,20 @@ async def moderation_callback(update: Update, context: ContextTypes.DEFAULT_TYPE
         with contextlib.suppress(TelegramError):
             await query.answer('Записал: решение верное' if verdict == 'correct'
                                else 'Записал: ложное срабатывание')
+        current = chat_moderation.incident(reference_id)
+        remaining = None
+        if (current.get('status') == 'confirmed' and current.get('action') in ('warn', 'mute')
+                and current.get('user_id') == user_id and current.get('chat_id') == chat_id):
+            remaining = _mod_report_markup(chat_id, user_id, incident_id=reference_id, allow_ban=False)
+        elif verdict != 'wrong' and _mod_retry_allowed(current, reference_id):
+            remaining = _mod_report_markup(chat_id, user_id, incident_id=reference_id, retryable=True)
         with contextlib.suppress(TelegramError):
-            await query.edit_message_reply_markup(reply_markup=None)
+            await query.edit_message_reply_markup(reply_markup=remaining)
         _moderation_pending_media.pop(reference_id, None)
         if verdict == 'wrong':
             # Ложное срабатывание не должно размножаться через чёрный список.
-            extra = (' Медиа убрано из чёрного списка.'
+            extra = ('Оценка сохранена. Наказание действует до отмены кнопкой «Снять». ' if remaining else '')
+            extra += (' Медиа убрано из чёрного списка.'
                      if _mod_unblock_for_review(reference_id, review) else '')
             target = review.get('media') if isinstance(review.get('media'), dict) else {}
             if chat_moderation.allow_media(reference_id, [target.get('file_unique_id')],
@@ -35085,13 +35414,38 @@ async def moderation_callback(update: Update, context: ContextTypes.DEFAULT_TYPE
             await _mod_tell_admin_result(context.bot, query, extra.strip(), markup)
         return True
     incident_id = reference_id
-    async with _moderation_action_lock:
+    async with _mod_chat_lock(chat_id):
         incident = chat_moderation.incident(incident_id) if chat_moderation is not None else {}
         if not incident or incident.get('chat_id') != chat_id or incident.get('user_id') != user_id:
             await query.answer('Отчёт устарел или создан в режиме наблюдения. Используйте команды модерации.', show_alert=True)
             return True
         if incident.get('status') == 'undone':
             await query.answer('Это решение уже отменено')
+            return True
+        if verb == 'retry':
+            if not _mod_active(chat_id) or not _mod_retry_allowed(incident, incident_id):
+                await query.answer('Повтор недоступен. Проверьте /modlog.', show_alert=True)
+                return True
+            try:
+                rights = await _mod_get_member(context.bot, chat_id, context.bot.id)
+            except TelegramError:
+                rights = None
+            if not getattr(rights, 'can_restrict_members', False):
+                await query.answer('Нет подтверждения права ограничивать участников.', show_alert=True)
+                return True
+            target = _mod_message_stub(chat_id, user_id, incident['message_id'], group=incident.get('group'))
+            decision = dict(action='mute', delete=True, minutes=incident['minutes'], retry_id=incident_id)
+            result = await _mod_apply(context.bot, target, decision, incident['category'], incident['reason'])
+            chat_moderation.log_decision(chat_id, user_id, 'участник', incident['category'],
+                                         decision['applied_action'], 'повтор админом', result, '')
+            with contextlib.suppress(TelegramError):
+                await query.answer(result[:190], show_alert=True)
+            updated = chat_moderation.incident(incident_id)
+            if not updated.get('retryable'):
+                markup = (_mod_report_markup(chat_id, user_id, incident_id=incident_id, allow_ban=False)
+                          if updated.get('status') == 'confirmed' else None)
+                with contextlib.suppress(TelegramError):
+                    await query.edit_message_reply_markup(reply_markup=markup)
             return True
         if verb == 'undo':
             restored = False

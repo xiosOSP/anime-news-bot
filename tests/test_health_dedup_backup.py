@@ -269,6 +269,8 @@ class TestBackup:
         st = MagicMock(daily_backup=enabled, last_backup_date=last_date, tz_offset=3)
         monkeypatch.setattr(anime_news_bot, 'settings', st)
         monkeypatch.setattr(anime_news_bot, '_local_now', lambda: now)
+        monkeypatch.setattr(anime_news_bot, 'ADMIN_ID', admins[0])
+        monkeypatch.setenv('BACKUP_EXTRA_ADMIN_IDS', ','.join(map(str, admins[1:])))
         monkeypatch.setattr(anime_news_bot, '_all_admin_ids', lambda: set(admins))
         bot = MagicMock()
         bot.send_document = AsyncMock()

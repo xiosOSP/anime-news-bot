@@ -14,6 +14,21 @@ class PublicationBot:
         self._before_send = before_send
         self._lock = asyncio.Lock()
         self.started = False
+        self.message_ids = []
+
+    async def run_guarded(self, prepare, news, uncertain):
+        """Only retry an unexpected exception if no Telegram call has started."""
+        try:
+            ok = await prepare(self, news)
+        except uncertain:
+            raise
+        except Exception as exc:
+            if self.started:
+                raise uncertain('Ошибка после начала отправки') from exc
+            raise
+        if not ok and self.message_ids:
+            raise uncertain('Telegram уже принял часть публикации')
+        return ok
 
     def __getattr__(self, name):
         method = getattr(self._bot, name)
@@ -30,7 +45,12 @@ class PublicationBot:
                         if not accepted:
                             raise RuntimeError('Publication reservation could not be persisted')
                     self.started = True
-            return await method(*args, **kwargs)
+            result = await method(*args, **kwargs)
+            for msg in result if isinstance(result, (list, tuple)) else (result,):
+                mid = getattr(msg, 'message_id', None)
+                if type(mid) is int:
+                    self.message_ids.append(mid)
+            return result
 
         return send
 
