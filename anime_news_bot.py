@@ -34115,6 +34115,44 @@ async def _mod_media_retry(bot: Bot, message, delay: int) -> None:
             _mod_finish_wait(message, 'missed')
 
 
+# Только счётчики за текущий запуск. В лог не попадают сообщения и данные людей.
+_mod_traffic = OrderedDict()
+
+
+def _mod_count(chat_id, stage):
+    row = _mod_traffic.setdefault(chat_id, {})
+    if len(_mod_traffic) > 200:
+        _mod_traffic.popitem(last=False)
+    row[stage] = row.get(stage, 0) + 1
+    if row[stage] == 1:
+        logger.info('Модерация …%03d — первое событие %s', abs(chat_id) % 1000, stage)
+
+
+async def _mod_rights(bot, chat_id):
+    try:
+        member = await asyncio.wait_for(bot.get_chat_member(chat_id, bot.id), timeout=5)
+    except (TelegramError, asyncio.TimeoutError) as exc:
+        return 'Права не проверены (' + type(exc).__name__ + ')'
+    if member.status == 'creator':
+        return 'Все права'
+    if member.status != 'administrator':
+        return 'Нет прав администратора (' + str(member.status) + ')'
+    delete = 'да' if getattr(member, 'can_delete_messages', False) else 'нет'
+    restrict = 'да' if getattr(member, 'can_restrict_members', False) else 'нет'
+    return f'Удаление — {delete}, ограничение участников — {restrict}'
+
+
+async def _mod_probe_job(context):
+    if not feature_enabled('chat_moderation') or chat_moderation is None:
+        return
+    chats = sorted(chat_moderation.enabled_chats())
+    logger.info('Модерация — %s, чатов %d', chat_moderation.mode, len(chats))
+    for chat_id in chats:
+        rights = await _mod_rights(context.bot, chat_id)
+        logger.info('Модерация …%03d — %s, счётчики %s', abs(chat_id) % 1000,
+                    rights, _mod_traffic.get(chat_id, {}))
+
+
 async def moderation_message_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Text and media have independent checks; LLM outages do not disable rules."""
     if not feature_enabled('chat_moderation') or chat_moderation is None:
@@ -34150,6 +34188,8 @@ async def moderation_message_handler(update: Update, context: ContextTypes.DEFAU
     user_id, actor_name = _mod_actor(message)
     attachment = media_attachment(message)
     attachment_key = getattr(attachment[0], 'file_unique_id', '') if attachment else ''
+    if not getattr(update, 'mod_retry', False):
+        _mod_count(chat.id, 'media' if attachment else 'text')
     repeat_key = hashlib.sha256((_mod_normalize(text) + '\0' + attachment_key).encode()).hexdigest()
     # Update id is stable on Telegram retries. A changed edit is checked again.
     fingerprint = _mod_update_fingerprint(chat.id, message, text, attachment_key)
@@ -34221,8 +34261,11 @@ async def moderation_message_handler(update: Update, context: ContextTypes.DEFAU
         local = dict(category='flood', severity=2, confident=True, reason=rate_outcome['escalation'])
     if local is None and attachment is None:
         return
+    _mod_count(chat.id, 'candidate')
     if await _mod_admin_exempt(context.bot, message):
+        _mod_count(chat.id, 'exempt')
         return
+    _mod_count(chat.id, 'checking')
     source = 'локальные правила'
     media = None
     remove_locally = bool(not rate_outcome.get('escalation') and local and local.get('confident') and local.get('category') != 'belittling'
@@ -34544,8 +34587,14 @@ async def moderation_command(update, context: ContextTypes.DEFAULT_TYPE):
     args = context.args or []
     if not args:
         enabled = feature_enabled('chat_moderation') and chat_moderation.is_enabled(chat.id)
+        extra = ''
+        if enabled:
+            rights = await _mod_rights(context.bot, chat.id)
+            counts = _mod_traffic.get(chat.id, {})
+            extra = (f'\n{rights}\nС запуска получено текстовых сообщений и правок — '
+                     f'{counts.get("text", 0)}, медиа — {counts.get("media", 0)}.')
         await message.reply_text('🛡 Модерация: ' + ('включена' if enabled else 'выключена')
-                                 + f'. Режим: {chat_moderation.mode}.\n/moderation on | off')
+                                 + f'. Режим: {chat_moderation.mode}.{extra}\n/moderation on | off')
         return
     if len(args) != 1 or args[0].lower() not in ('on', 'off'):
         await message.reply_text('Используй /moderation on или /moderation off.')
@@ -37127,6 +37176,11 @@ async def setup_bot_commands(app: Application) -> None:
         episodes_digest_job, interval=600, first=90, name='episodes_digest',
         job_kwargs=JOB_KWARGS,
     )
+    if feature_enabled('chat_moderation'):
+        app.job_queue.run_repeating(
+            _mod_probe_job, interval=900, first=8, name='moderation_probe',
+            job_kwargs=JOB_KWARGS,
+        )
     # Отдельная задача, а не job: job_queue сам стоит в очереди того же loop и
     # при блокировке опоздал бы вместе с ним, то есть измерял бы себя.
     _start_event_loop_lag_monitor()

@@ -2,8 +2,8 @@
   "schema": 1,
   "python_target": "3.11",
   "content_normalization": "UTF-8 text uses LF; binary files are unchanged",
-  "git_commit": "bdde3c1e54accf97f889ccee917dd56cffc93d25",
-  "generated_at_utc": "2026-12-29T15:17:44.374236+00:00",
+  "git_commit": "c00292e5c6bb0b38b67e411b5c93a53921559de5",
+  "generated_at_utc": "2026-12-29T19:42:13.376473+00:00",
   "files": {
     ".claude/skills/find-skills/SKILL.md": {
       "sha256": "c00eeea0e13e74fe4a9d84ba0a8542205a1b736d65f13134fe1a6647eb14976f",
@@ -42,8 +42,8 @@
       "bytes": 36002
     },
     "anime_news_bot.py": {
-      "sha256": "b6551a3b084efe0dc987a64181b499072cc1a8c148839daa26a872d24a919f80",
-      "bytes": 2115742
+      "sha256": "4f86edaeb934a8b5915cd50cb5c1fd30f21ed3896d913cc82e1272915dfa2d2e",
+      "bytes": 2118313
     },
     "child_env.py": {
       "sha256": "788675a7134d34e952dd7dc3d68da28dd87d36af875e5916d354d0d5d9ea10ba",
@@ -644,6 +644,10 @@
     "tests/test_moderation_polish.py": {
       "sha256": "01db795c0463a9ac29e1efc2bf1a4f12222fd4e13dd4de28ae9b7e46f1cc3021",
       "bytes": 12614
+    },
+    "tests/test_moderation_probe.py": {
+      "sha256": "ca04f4674c4ec781bfe263415166cfc9de1a7b3f6cd5fec0a227486898c7d843",
+      "bytes": 1682
     },
     "tests/test_moderation_provider_fallback.py": {
       "sha256": "5b07268fa175a05afd1159e41b8b749bf637d1bfecb9a9b6576554bf873ae06c",
