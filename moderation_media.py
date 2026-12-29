@@ -389,6 +389,7 @@ def rating_model_paths():
 
 def _rating_session(path):
     import onnxruntime
+    onnxruntime.disable_telemetry_events()
     options = onnxruntime.SessionOptions()
     options.enable_cpu_mem_arena = False
     options.intra_op_num_threads = 1
@@ -734,6 +735,7 @@ def build_detector():
     подменяем конструктор на время вызова и сразу возвращаем на место.
     """
     import onnxruntime
+    onnxruntime.disable_telemetry_events()
     from nudenet import NudeDetector
     options = onnxruntime.SessionOptions()
     options.enable_cpu_mem_arena = False

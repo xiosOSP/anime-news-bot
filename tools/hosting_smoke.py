@@ -38,6 +38,8 @@ def check(title: str, fn) -> bool:
 
 def nudenet_detects(workdir: Path) -> str:
     from PIL import Image
+    import onnxruntime
+    onnxruntime.disable_telemetry_events()
     from nudenet import NudeDetector
     path = workdir / 'blank.jpg'
     Image.new('RGB', (320, 240), (200, 150, 120)).save(path)
