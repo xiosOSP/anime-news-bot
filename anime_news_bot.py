@@ -32824,13 +32824,14 @@ async def _mod_admin_exempt(bot: Bot, message) -> bool:
         # A channel sender is not necessarily an administrator of this group.
         return int(sender.id) == int(message.chat_id)
     user_id, _ = _mod_actor(message)
-    if user_id in _all_admin_ids():
-        return True
+    # Права управления ботом не определяют роль автора в конкретной группе.
+    # Служебные команды администраторов проверяются отдельно в _mod_admin_command.
     try:
         member = await bot.get_chat_member(message.chat_id, user_id)
         return getattr(member, 'status', '') in ('administrator', 'creator')
     except TelegramError:
-        return False  # Current status is checked again before any sanction.
+        # Не расширяем санкции на операторов при недоступном Telegram.
+        return user_id in _all_admin_ids()
 
 
 # Minimum confidence for an automatic LLM-backed action. Ambiguous categories

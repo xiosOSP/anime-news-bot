@@ -2,8 +2,8 @@
   "schema": 1,
   "python_target": "3.11",
   "content_normalization": "UTF-8 text uses LF; binary files are unchanged",
-  "git_commit": "c00292e5c6bb0b38b67e411b5c93a53921559de5",
-  "generated_at_utc": "2026-12-29T19:42:13.376473+00:00",
+  "git_commit": "2d5dae0865961080fe78c50506d55e4c193e69ef",
+  "generated_at_utc": "2026-12-29T19:53:13.911007+00:00",
   "files": {
     ".claude/skills/find-skills/SKILL.md": {
       "sha256": "c00eeea0e13e74fe4a9d84ba0a8542205a1b736d65f13134fe1a6647eb14976f",
@@ -14,8 +14,8 @@
       "bytes": 695
     },
     ".env.example": {
-      "sha256": "1d45114ec32deffad57d13ba2928bab66cf9fc248bb0e9bcb2f959028479257a",
-      "bytes": 23880
+      "sha256": "d35d1886b1b19757b62ad3541a21b84b99ead4354add4826b7f5411fd1a2889a",
+      "bytes": 24008
     },
     ".gitattributes": {
       "sha256": "d60f352d0db1404c70afb4bb8b2ca3fd1c610572aa40720e8a0b7baa7885418c",
@@ -42,16 +42,16 @@
       "bytes": 36002
     },
     "anime_news_bot.py": {
-      "sha256": "4f86edaeb934a8b5915cd50cb5c1fd30f21ed3896d913cc82e1272915dfa2d2e",
-      "bytes": 2118313
+      "sha256": "56a10f18f5a8307af78962a0c87a0a6005aab54f3344921a85fbb4be65b9973e",
+      "bytes": 2118607
     },
     "child_env.py": {
       "sha256": "788675a7134d34e952dd7dc3d68da28dd87d36af875e5916d354d0d5d9ea10ba",
       "bytes": 3586
     },
     "docs/chat-moderation.md": {
-      "sha256": "433059509a2d0d09462e053898439a4459abbecbb17ce2c61d432a92bf0b3307",
-      "bytes": 77251
+      "sha256": "060eb490f902832d52cd9288b7268a04235c9e91f762a43a42634544688d0a2c",
+      "bytes": 77781
     },
     "docs/env-reference.md": {
       "sha256": "fa540c2009373090ef8941334931624462910104244d679079c97533642578d8",
@@ -570,8 +570,8 @@
       "bytes": 5123
     },
     "tests/test_moderation_admins.py": {
-      "sha256": "18ba2dd17aaa7ba9f51065c3e004b646f89c956009b50b66695bd70c35dbed3b",
-      "bytes": 11761
+      "sha256": "1a67d839a563b935bc6e4730c9e73af8d8c4b98290bf74d231980935e78f160f",
+      "bytes": 13215
     },
     "tests/test_moderation_audit_fixes.py": {
       "sha256": "63c93d0401d3f3ac1e70fcc7ed5f0fa48716d1a7ec4d0f7716126bcf79f3b0c0",

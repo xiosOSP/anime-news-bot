@@ -248,3 +248,37 @@ async def test_bot_operator_can_be_banned_manually_when_regular_member(state, mo
     query = NS(data='mod:ban:-100:7:a', answer=AsyncMock(), edit_message_reply_markup=AsyncMock())
     await bot.moderation_callback(NS(callback_query=query), NS(bot=tg))
     tg.ban_chat_member.assert_awaited_once_with(-100, 7)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('status', ['member', 'administrator', 'creator'])
+async def test_bot_operator_exemption_depends_on_this_group(state, status):
+    state.set_moderate_admins(False)
+    tg = telegram(status)
+    await handle(tg, message())
+    tg.get_chat_member.assert_any_await(-100, 7)
+    assert tg.delete_message.await_count == int(status == 'member')
+    assert tg.restrict_chat_member.await_count == int(status == 'member')
+
+
+@pytest.mark.asyncio
+async def test_operator_role_lookup_timeout_does_not_expand_sanctions(state):
+    state.set_moderate_admins(False)
+    tg = telegram()
+    tg.get_chat_member.side_effect = TimedOut()
+    await handle(tg, message())
+    tg.delete_message.assert_not_awaited()
+    tg.restrict_chat_member.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_operator_member_media_reaches_scanner_with_admin_checks_off(state, monkeypatch):
+    state.set_moderate_admins(False)
+    tg = telegram('member')
+    scan = AsyncMock(return_value=NS(status='checked', category=None, score=0, frames=1))
+    monkeypatch.setattr(bot, '_moderation_media_scanner', NS(check=scan))
+    monkeypatch.setattr(bot, '_low_memory_mode', lambda: False)
+    await handle(tg, message(text=None, sticker=NS(file_id='fake', file_unique_id='test',
+                                                   is_video=False, is_animated=False)))
+    scan.assert_awaited_once()
+    tg.delete_message.assert_not_awaited()
