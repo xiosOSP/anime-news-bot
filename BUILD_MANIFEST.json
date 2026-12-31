@@ -2,8 +2,8 @@
   "schema": 1,
   "python_target": "3.11",
   "content_normalization": "UTF-8 text uses LF; binary files are unchanged",
-  "git_commit": "2d5dae0865961080fe78c50506d55e4c193e69ef",
-  "generated_at_utc": "2026-12-31T10:46:19.266485+00:00",
+  "git_commit": "531eac72a7eae690e4aaef69e516171e6de32d24",
+  "generated_at_utc": "2026-12-31T10:48:20.253196+00:00",
   "files": {
     ".claude/skills/find-skills/SKILL.md": {
       "sha256": "c00eeea0e13e74fe4a9d84ba0a8542205a1b736d65f13134fe1a6647eb14976f",
@@ -54,8 +54,8 @@
       "bytes": 78548
     },
     "docs/env-reference.md": {
-      "sha256": "fa540c2009373090ef8941334931624462910104244d679079c97533642578d8",
-      "bytes": 22925
+      "sha256": "87cbe9ed125cbc0cad93f0347914f8a89a5487ae00316aed6bf0c89645b158f6",
+      "bytes": 22981
     },
     "docs/llm-providers.md": {
       "sha256": "a126320943871b8696e6219739eb37cd6d15bed86661230ec6d07e8e88b365b0",
