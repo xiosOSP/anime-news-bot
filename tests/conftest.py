@@ -20,6 +20,8 @@ os.environ['DATA_DIR'] = _TEST_DATA_DIR
 # на тесном раннере он выключил бы ролики, и тесты видео падали бы не из-за кода.
 os.environ.setdefault('LOW_MEMORY_MODE', 'off')
 
+# Existing suites exercise the full optional ruleset.
+os.environ['MODERATION_SPAM_ONLY'] = 'false'
 import anime_news_bot as _bot
 
 # Сверка тайтлов ходит в Shikimori. Тесты сбора не должны зависеть от сети,

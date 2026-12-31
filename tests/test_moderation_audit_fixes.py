@@ -444,3 +444,51 @@ def test_modlog_is_cut_by_whole_entries():
     assert text.endswith('/unwarn ответом на сообщение участника.')
     body = text.split('</blockquote>')[-2]
     assert not body.rstrip().endswith('&')
+
+
+@pytest.fixture
+def spam_only(state, monkeypatch):
+    monkeypatch.setattr(bot, 'MODERATION_SPAM_ONLY', True)
+    monkeypatch.setattr(bot, '_moderation_rate', {})
+    monkeypatch.setattr(bot, '_moderation_media_scanner', NS(check=AsyncMock(side_effect=AssertionError())))
+    monkeypatch.setattr(bot, '_moderation_classify', AsyncMock(side_effect=AssertionError()))
+    monkeypatch.setattr(state, 'find_blocked_media', lambda *a, **k: pytest.fail('media lookup'))
+    return state
+
+
+@pytest.mark.asyncio
+async def test_only_spam_ignores_content_and_old_warns(spam_only):
+    tg = telegram()
+    spam_only.add_warn(CHAT, 7, 'hate')
+    await handle(tg, message(1, 'ты мразь'))
+    await handle(tg, message(2, 'Путин'))
+    await handle(tg, message(3, 'не вступайте https://t.me/+test'))
+    tg.delete_message.assert_not_awaited()
+    assert not spam_only.recent_log()
+    await handle(tg, message(4, 'Подписывайтесь на наш канал https://t.me/example'))
+    tg.delete_message.assert_awaited_once_with(CHAT, 4)
+    tg.restrict_chat_member.assert_not_awaited()
+    assert spam_only.recent_log()[-1]['category'] == 'spam'
+
+
+@pytest.mark.asyncio
+async def test_only_spam_keeps_rate_for_stickers_without_scanning(spam_only):
+    tg = telegram()
+    for i in range(3):
+        st = NS(file_unique_id=str(i), file_id='f', is_video=False, is_animated=False)
+        await handle(tg, message(i + 1, None, sticker=st))
+    tg.delete_message.assert_awaited_once_with(CHAT, 3)
+    tg.restrict_chat_member.assert_awaited_once()
+    assert spam_only.recent_log()[-1]['category'] == 'flood'
+
+
+@pytest.mark.asyncio
+async def test_only_spam_repeated_captions_and_old_decision(spam_only):
+    tg = telegram()
+    for i in range(3):
+        await handle(tg, message(i + 1, None, caption='https://example.org/offer',
+                                 photo=[NS(file_unique_id=str(i), file_id='f')]))
+    tg.delete_message.assert_awaited_once_with(CHAT, 3)
+    assert spam_only.recent_log()[-1]['category'] == 'spam'
+    await bot._mod_enforce(tg, message(4), 'nsfw', 'old', 'old')
+    assert tg.delete_message.await_count == 1

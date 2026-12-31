@@ -1925,8 +1925,16 @@ MODERATION_LOG_MAX = max(0, min(500, _env_int('MODERATION_LOG_MAX', 50)))
 # не было. Ноль — писать каждое решение сразу, как раньше.
 MODERATION_LOG_FLUSH_SEC = max(0, min(3600, _env_int('MODERATION_LOG_FLUSH_SEC', 30)))
 MODERATION_REPEAT_WINDOW_SEC = max(10, min(3600, _env_int('MODERATION_REPEAT_WINDOW_SEC', 120)))
-MODERATION_MEDIA_ENABLED = _env('MODERATION_MEDIA_ENABLED', 'true').lower() == 'true'
-MODERATION_LLM_ENABLED = _env_bool('MODERATION_LLM_ENABLED', bool(
+MODERATION_SPAM_ONLY = _env_bool('MODERATION_SPAM_ONLY', True)
+_MOD_SPAM_CATEGORIES = frozenset(('spam', 'flood'))
+
+
+def _mod_enabled_category(category):
+    return category in (_MOD_SPAM_CATEGORIES if MODERATION_SPAM_ONLY else MODERATION_RULES)
+
+
+MODERATION_MEDIA_ENABLED = not MODERATION_SPAM_ONLY and _env('MODERATION_MEDIA_ENABLED', 'true').lower() == 'true'
+MODERATION_LLM_ENABLED = not MODERATION_SPAM_ONLY and _env_bool('MODERATION_LLM_ENABLED', bool(
     _env('MODERATION_LLM_API_KEY', '').strip() and _env('MODERATION_LLM_MODEL', '').strip()))
 _moderation_media_scanner = MediaScanner(
     timeout=_env_int('MODERATION_MEDIA_TIMEOUT_SEC', 25),
@@ -2797,6 +2805,26 @@ def _mod_note_belittling(chat_id: int, author_id: int, target_id: int) -> int:
     return len(marks)
 
 
+_MOD_PUBLIC_PROMO = re.compile(
+    r'^(?:всем\s+|ребята[,! ]+)?(?:подпишись|подпишитесь|подписывайся|подписывайтесь|'
+    r'вступай(?:те)?|залетай(?:те)?|заходи(?:те)?)\b'
+    r'(?:\s+(?:на|в|мой|наш|мою|нашу|этот|канал|группу|чат|паблик|по|ссылке|сюда|ко|мне))*'
+    r'[\s!,:—–-]*$', re.I)
+
+
+def _mod_advertisement(text):
+    raw = str(text or '').strip()
+    if re.search(r'\b(?:не|нельзя|запрещено|осторожно)\s+(?:надо\s+)?(?:подпис|вступ|залет|заход)', raw, re.I):
+        return False
+    if _MOD_INVITE_RE.search(raw) and _MOD_PROMO_RE.search(raw):
+        return True
+    link = _MOD_TEXT_URL_RE.search(raw)
+    if not link:
+        return False
+    prefix = raw[:link.start()].strip()
+    return bool(_MOD_PUBLIC_PROMO.fullmatch(prefix))
+
+
 def _mod_local_check(chat_id: int, user_id: int, text: str, *, reply_to_user=False,
                      reply_to_admin=False, repeat_key=None) -> Optional[dict]:
     """Первый уровень: дёшево и без модели.
@@ -2810,8 +2838,8 @@ def _mod_local_check(chat_id: int, user_id: int, text: str, *, reply_to_user=Fal
     пропускала его целиком.
     """
     normalized = _mod_normalize(text)
-    verdict = check_moderation_text(text, reply_to_user=reply_to_user,
-                                    reply_to_admin=reply_to_admin)
+    verdict = None if MODERATION_SPAM_ONLY else check_moderation_text(
+        text, reply_to_user=reply_to_user, reply_to_admin=reply_to_admin)
     if verdict is not None and verdict.confident:
         return verdict.as_dict()
 
@@ -2865,6 +2893,12 @@ def _mod_local_check(chat_id: int, user_id: int, text: str, *, reply_to_user=Fal
             return {'category': 'spam', 'confident': True, 'severity': 2 if advert else 1,
                     'reason': f'одно и то же сообщение повторено {len(repeat_groups)} раз'
                               + (' (со ссылкой)' if advert else '')}
+    if MODERATION_SPAM_ONLY:
+        # Не реагируем на одиночную ссылку, обсуждение рекламы или слово «бесплатно».
+        if _mod_advertisement(text):
+            return dict(category='spam', confident=True, severity=2,
+                        reason='прямой рекламный призыв со ссылкой')
+        return None
     if verdict is not None:
         return verdict.as_dict()
     if not normalized:
@@ -3655,7 +3689,8 @@ class ChatModerationStore:
         with self._lock:
             self._prune_locked()
             row = (self._data.get('users') or {}).get(self._key(chat_id, user_id)) or {}
-            return len(row.get('warns') or [])
+            return sum(1 for warn in row.get('warns') or []
+                       if not MODERATION_SPAM_ONLY or warn.get('category') in _MOD_SPAM_CATEGORIES)
 
     def add_warn(self, chat_id, user_id, category: str, note: str = '') -> int:
         """Записывает предупреждение и возвращает их суммарное число."""
@@ -31118,7 +31153,7 @@ def _doctor_env_conflicts() -> list[tuple[str, bool, str]]:
                      f'{WORKER_MEMORY_MB_MIN} МБ'))
     if MODERATION_MEDIA_ENABLED and _low_memory_mode():
         rows.append(('Проверка медиа', False, 'Экономный режим отключил детектор, доступен чёрный список'))
-    if not MODERATION_MEDIA_ENABLED:
+    if not MODERATION_MEDIA_ENABLED and not MODERATION_SPAM_ONLY:
         rows.append(('Проверка медиа', False,
                      'MODERATION_MEDIA_ENABLED выключает проверку: 18+ бот не увидит'))
     return rows
@@ -32824,13 +32859,14 @@ async def _mod_admin_exempt(bot: Bot, message) -> bool:
         # A channel sender is not necessarily an administrator of this group.
         return int(sender.id) == int(message.chat_id)
     user_id, _ = _mod_actor(message)
-    if user_id in _all_admin_ids():
-        return True
+    # Права управления ботом не определяют роль автора в конкретной группе.
+    # Служебные команды администраторов проверяются отдельно в _mod_admin_command.
     try:
         member = await bot.get_chat_member(message.chat_id, user_id)
         return getattr(member, 'status', '') in ('administrator', 'creator')
     except TelegramError:
-        return False  # Current status is checked again before any sanction.
+        # Не расширяем санкции на операторов при недоступном Telegram.
+        return user_id in _all_admin_ids()
 
 
 # Minimum confidence for an automatic LLM-backed action. Ambiguous categories
@@ -33102,7 +33138,7 @@ async def _mod_enforce(bot: Bot, message, category: str, reason: str, source: st
     force_delete — удалить, даже если сама категория сейчас не наказывается
     (16+ из чёрного списка админа): только удаление, без предупреждения.
     """
-    if chat_moderation is None or category not in MODERATION_RULES:
+    if chat_moderation is None or not _mod_enabled_category(category):
         return ''
     if category == 'spoiler_16' and getattr(message, 'has_media_spoiler', False):
         return ''
@@ -33487,6 +33523,8 @@ async def _mod_apply(bot: Bot, message, decision: dict, category: str,
     anonymous = getattr(message, 'sender_chat', None) is not None
     action = str(decision.get('action') or 'none')
     decision['applied_action'] = 'none'
+    if not _mod_enabled_category(category):
+        return 'категория отключена'
     if chat_moderation is None:
         return 'хранилище модерации недоступно'
     identity_key = (chat_id, message.message_id)
@@ -34146,7 +34184,8 @@ async def _mod_probe_job(context):
     if not feature_enabled('chat_moderation') or chat_moderation is None:
         return
     chats = sorted(chat_moderation.enabled_chats())
-    logger.info('Модерация — %s, чатов %d', chat_moderation.mode, len(chats))
+    logger.info('Модерация — %s, чатов %d, правила — %s', chat_moderation.mode, len(chats),
+                'только спам и флуд' if MODERATION_SPAM_ONLY else 'все')
     for chat_id in chats:
         rights = await _mod_rights(context.bot, chat_id)
         logger.info('Модерация …%03d — %s, счётчики %s', abs(chat_id) % 1000,
@@ -34190,7 +34229,8 @@ async def moderation_message_handler(update: Update, context: ContextTypes.DEFAU
     attachment_key = getattr(attachment[0], 'file_unique_id', '') if attachment else ''
     if not getattr(update, 'mod_retry', False):
         _mod_count(chat.id, 'media' if attachment else 'text')
-    repeat_key = hashlib.sha256((_mod_normalize(text) + '\0' + attachment_key).encode()).hexdigest()
+    repeat_attachment = '' if MODERATION_SPAM_ONLY and _MOD_LINK_RE.search(content_text) else attachment_key
+    repeat_key = hashlib.sha256((_mod_normalize(text) + '\0' + repeat_attachment).encode()).hexdigest()
     # Update id is stable on Telegram retries. A changed edit is checked again.
     fingerprint = _mod_update_fingerprint(chat.id, message, text, attachment_key)
     is_retry = bool(getattr(update, 'mod_retry', False))
@@ -34238,7 +34278,7 @@ async def moderation_message_handler(update: Update, context: ContextTypes.DEFAU
     local = None if is_retry else _mod_local_check(
         chat.id, user_id, content_text, reply_to_user=bool(target), repeat_key=repeat_key)
     # Resolve admin targeting only for a potentially insulting reply.
-    if target and local is not None:
+    if not MODERATION_SPAM_ONLY and target and local is not None:
         try:
             member = await context.bot.get_chat_member(chat.id, target)
             target_admin = getattr(member, 'status', '') in ('creator', 'administrator')
@@ -34259,6 +34299,9 @@ async def moderation_message_handler(update: Update, context: ContextTypes.DEFAU
         # Удалить не вышло — сообщение в чате, и его содержимое проверяем как обычно.
     if rate_outcome.get('escalation'):
         local = dict(category='flood', severity=2, confident=True, reason=rate_outcome['escalation'])
+    if MODERATION_SPAM_ONLY:
+        # Частота и повтор уже учли вложение. Не сканировать даже старый чёрный список.
+        attachment = None
     if local is None and attachment is None:
         return
     _mod_count(chat.id, 'candidate')
@@ -34417,7 +34460,7 @@ async def moderation_message_handler(update: Update, context: ContextTypes.DEFAU
         local = verdict
         source = 'модель'
     category = str(local.get('category') or '')
-    if category not in MODERATION_RULES:
+    if not _mod_enabled_category(category):
         return
     severity, reason = int(local.get('severity') or 2), str(local.get('reason') or '')
     state, confidence, threshold = _mod_decision_state(
@@ -34591,7 +34634,8 @@ async def moderation_command(update, context: ContextTypes.DEFAULT_TYPE):
         if enabled:
             rights = await _mod_rights(context.bot, chat.id)
             counts = _mod_traffic.get(chat.id, {})
-            extra = (f'\n{rights}\nС запуска получено текстовых сообщений и правок — '
+            profile = 'Только спам и флуд' if MODERATION_SPAM_ONLY else 'Все правила'
+            extra = (f'\n{profile}\n{rights}\nС запуска получено текстовых сообщений и правок — '
                      f'{counts.get("text", 0)}, медиа — {counts.get("media", 0)}.')
         await message.reply_text('🛡 Модерация: ' + ('включена' if enabled else 'выключена')
                                  + f'. Режим: {chat_moderation.mode}.{extra}\n/moderation on | off')
@@ -34714,7 +34758,7 @@ async def modtest_command(update, context: ContextTypes.DEFAULT_TYPE):
     """
     text = ' '.join(context.args or '').strip()
     replied = getattr(update.message, 'reply_to_message', None)
-    if not text and replied is not None and media_attachment(replied) is not None:
+    if not MODERATION_SPAM_ONLY and not text and replied is not None and media_attachment(replied) is not None:
         scan = (await _moderation_media_scanner.check(context.bot, replied)
                 if MODERATION_MEDIA_ENABLED and not _low_memory_mode() else None)
         attachment = media_attachment(replied)
@@ -34760,8 +34804,10 @@ async def modtest_command(update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text('🧪 Локальная проверка медиа (без наказания):\n' + detail)
         return
     if not text and update.message.reply_to_message is not None:
-        text = (update.message.reply_to_message.text
-                or update.message.reply_to_message.caption or '')
+        text = (getattr(replied, 'text', None) or getattr(replied, 'caption', None) or '')
+        if MODERATION_SPAM_ONLY and not text and media_attachment(replied):
+            await update.message.reply_text('Медиа учитывается только для повторов и флуда.')
+            return
     if not text:
         await update.message.reply_text(
             'Как пользоваться: <code>/modtest ты дебил</code>\n'
@@ -35020,14 +35066,14 @@ async def modmiss_command(update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text(
             'Ответьте командой на пропущенное сообщение: '
             '<code>/modmiss spam</code>\n'
-            'Категории: <code>' + ', '.join(sorted(MODERATION_RULES)) + '</code>',
+            'Категории: <code>' + ', '.join(sorted(_MOD_SPAM_CATEGORIES if MODERATION_SPAM_ONLY else MODERATION_RULES)) + '</code>',
             parse_mode=ParseMode.HTML)
         return
     category = (str(context.args[0]).strip().lower() if context.args else '')
-    if category not in MODERATION_RULES:
+    if not _mod_enabled_category(category):
         await update.message.reply_text(
             'Неизвестная категория. Доступны: <code>'
-            + ', '.join(sorted(MODERATION_RULES)) + '</code>',
+            + ', '.join(sorted(_MOD_SPAM_CATEGORIES if MODERATION_SPAM_ONLY else MODERATION_RULES)) + '</code>',
             parse_mode=ParseMode.HTML)
         return
     note = ' '.join(context.args[1:]).strip() if len(context.args or []) > 1 else ''
@@ -35179,7 +35225,8 @@ def _moderation_stats_text() -> str:
     if MODERATION_MEDIA_ENABLED:
         media_status = 'отключена из-за экономии памяти' if _low_memory_mode() else 'включена'
     unchecked = sum(time.monotonic() - at <= 3600 for at in _moderation_unchecked_times)
-    engines = ('Проверка администрации: ' + ('включена' if chat_moderation.moderate_admins else 'выключена') + '\n'
+    engines = (('Только спам и флуд\n' if MODERATION_SPAM_ONLY else '') +
+               'Проверка администрации: ' + ('включена' if chat_moderation.moderate_admins else 'выключена') + '\n'
                + 'Локальные текстовые правила: включены\n'
                + f'Интервал между санкциями: {MODERATION_ACTION_COOLDOWN_SEC} с\n'
                + f'Проверка медиа: {media_status}\n'
@@ -35294,6 +35341,9 @@ async def modstats_command(update, context: ContextTypes.DEFAULT_TYPE):
 @admin_only
 async def modllmping_command(update, context: ContextTypes.DEFAULT_TYPE):
     """Live probe of the moderation model, independent from the news LLM."""
+    if MODERATION_SPAM_ONLY:
+        await update.message.reply_text('Проверяются только спам и флуд. Модель не используется.')
+        return
     if not MODERATION_LLM_ENABLED:
         await update.message.reply_text(
             '🛡 Модель модерации отключена. Включение: MODERATION_LLM_ENABLED=true '
@@ -35404,6 +35454,12 @@ async def moderation_callback(update: Update, context: ContextTypes.DEFAULT_TYPE
         await query.answer()
         return True
     reference_id = parts[4] if len(parts) == 5 else ''
+    if MODERATION_SPAM_ONLY and verb in ('pack', 'ok', 'retry', 'ban'):
+        record = (chat_moderation.review(reference_id) if verb in ('ok', 'pack')
+                  else chat_moderation.incident(reference_id)) if chat_moderation else {}
+        if verb in ('pack', 'ban') or not _mod_enabled_category(record.get('category')):
+            await query.answer('Сейчас включены только спам и флуд', show_alert=True)
+            return True
     if verb == 'unblk':
         entry_id = chat_moderation.blocked_media_by_digest(reference_id) if chat_moderation else ''
         removed = chat_moderation.unblock_media(entry_id, chat_id=_mod_command_scope(update)) if entry_id else 0

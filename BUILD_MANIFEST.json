@@ -2,8 +2,8 @@
   "schema": 1,
   "python_target": "3.11",
   "content_normalization": "UTF-8 text uses LF; binary files are unchanged",
-  "git_commit": "c00292e5c6bb0b38b67e411b5c93a53921559de5",
-  "generated_at_utc": "2026-12-29T19:42:13.376473+00:00",
+  "git_commit": "2d5dae0865961080fe78c50506d55e4c193e69ef",
+  "generated_at_utc": "2026-12-31T10:46:19.266485+00:00",
   "files": {
     ".claude/skills/find-skills/SKILL.md": {
       "sha256": "c00eeea0e13e74fe4a9d84ba0a8542205a1b736d65f13134fe1a6647eb14976f",
@@ -14,8 +14,8 @@
       "bytes": 695
     },
     ".env.example": {
-      "sha256": "1d45114ec32deffad57d13ba2928bab66cf9fc248bb0e9bcb2f959028479257a",
-      "bytes": 23880
+      "sha256": "fd8744e44ff80a17a28d083eea9c625d8868ccb4896b2822e882b3a4772b510b",
+      "bytes": 24036
     },
     ".gitattributes": {
       "sha256": "d60f352d0db1404c70afb4bb8b2ca3fd1c610572aa40720e8a0b7baa7885418c",
@@ -42,16 +42,16 @@
       "bytes": 36002
     },
     "anime_news_bot.py": {
-      "sha256": "4f86edaeb934a8b5915cd50cb5c1fd30f21ed3896d913cc82e1272915dfa2d2e",
-      "bytes": 2118313
+      "sha256": "621811cc26969e2a0e46bc9dc0b6b39d1b83741a9a8541f779f421643c8c1820",
+      "bytes": 2122179
     },
     "child_env.py": {
       "sha256": "788675a7134d34e952dd7dc3d68da28dd87d36af875e5916d354d0d5d9ea10ba",
       "bytes": 3586
     },
     "docs/chat-moderation.md": {
-      "sha256": "433059509a2d0d09462e053898439a4459abbecbb17ce2c61d432a92bf0b3307",
-      "bytes": 77251
+      "sha256": "af7dd183eaa0aa82d187e3742f993ba9afb2c2b1dec49a1862bb47f8f91dedb4",
+      "bytes": 78548
     },
     "docs/env-reference.md": {
       "sha256": "fa540c2009373090ef8941334931624462910104244d679079c97533642578d8",
@@ -154,8 +154,8 @@
       "bytes": 2319
     },
     "tests/conftest.py": {
-      "sha256": "329128e30662deb1740b74d577e2249ef8d925df2ca546633e198334e1f2b10e",
-      "bytes": 10792
+      "sha256": "9e69316414abf37d16220772dcaab0ef02579064f56c0ce851d848aeb5b4ffd1",
+      "bytes": 10891
     },
     "tests/e2e/test_cli_contract.py": {
       "sha256": "d2458cec46557934a4a39383d91b6959ffb1f68793c687533a86b81e0a2b6fc8",
@@ -570,12 +570,12 @@
       "bytes": 5123
     },
     "tests/test_moderation_admins.py": {
-      "sha256": "18ba2dd17aaa7ba9f51065c3e004b646f89c956009b50b66695bd70c35dbed3b",
-      "bytes": 11761
+      "sha256": "1a67d839a563b935bc6e4730c9e73af8d8c4b98290bf74d231980935e78f160f",
+      "bytes": 13215
     },
     "tests/test_moderation_audit_fixes.py": {
-      "sha256": "63c93d0401d3f3ac1e70fcc7ed5f0fa48716d1a7ec4d0f7716126bcf79f3b0c0",
-      "bytes": 22703
+      "sha256": "6afd8b8391762586435ecf515e4d7ce549867fa5ab018dcf455dc40f2a30ba7f",
+      "bytes": 24856
     },
     "tests/test_moderation_calibration_pr64.py": {
       "sha256": "f47b24b4b457381139476b1e635cbde1bb3b109a02f666f8b53812b333436f62",
